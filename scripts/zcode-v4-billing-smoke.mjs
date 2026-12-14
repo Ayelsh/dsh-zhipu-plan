@@ -293,10 +293,16 @@ const baseConfig = {
 }
 
 // =========================================================================
-// Task 4.3: Team Plan symmetry across BigModel & Z.ai + refreshCredential
+// Task 4.3: PAT exchange across BigModel & Z.ai + auto-refresh + login recovery
 // =========================================================================
 {
   const createdPayloads = []
+  const patRequests = []
+  let patIssueCount = 0
+  let patDisabled = false
+  let patLifetimeSec = 3_600
+  let forcePatError = false
+
   globalThis.fetch = async (url, init) => {
     const u = String(url)
     if (u.endsWith('/api/auth/z/login')) {
@@ -306,21 +312,47 @@ const baseConfig = {
       return new Response(JSON.stringify({
         code: 200,
         data: {
-          organizations: [{
-            organizationId: 'org-team',
-            organizationName: 'Acme Org',
-            projects: [{ projectId: 'proj-team', projectName: 'Core Project' }],
-          }],
+          organizations: [
+            {
+              organizationId: 'org-team',
+              organizationName: 'Acme Org',
+              projects: [
+                { projectId: 'proj-team', projectName: 'Team Project', projectType: 2 },
+                { projectId: 'proj-personal', projectName: '默认项目', projectType: 1 },
+              ],
+            },
+          ],
         },
       }), { status: 200 })
     }
-    if (u.includes('/api_keys/copy/')) {
-      return new Response(JSON.stringify({ code: 200, data: { secretKey: 'sec-123' } }), { status: 200 })
+    if (u.includes('/access_tokens') && init?.method === 'POST') {
+      patRequests.push({
+        url: u,
+        auth: init?.headers?.Authorization,
+        body: JSON.parse(init.body),
+      })
+      if (forcePatError) {
+        return new Response(JSON.stringify({ code: 404, msg: '接口不存在: /access_tokens' }), { status: 404 })
+      }
+      if (patDisabled) {
+        return new Response(JSON.stringify({ code: 0, data: { enable: false } }), { status: 200 })
+      }
+      patIssueCount += 1
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          enable: true,
+          accessToken: `pat-${patIssueCount}`,
+          tokenType: 'Bearer',
+          expiresIn: patLifetimeSec,
+          expiresAt: Math.floor(Date.now() / 1000) + patLifetimeSec,
+        },
+      }), { status: 200 })
     }
     if (u.endsWith('/api_keys') && init?.method === 'POST') {
       const body = JSON.parse(init.body)
-      createdPayloads.push({ url: u, body })
-      return new Response(JSON.stringify({ code: 200, data: { apiKey: 'ak-team', keyType: 2, name: 'zcode-team-api-key' } }), { status: 200 })
+      createdPayloads.push({ url: u, auth: init?.headers?.Authorization, body })
+      return new Response(JSON.stringify({ code: 200, data: { apiKey: body.name === 'zcode-team-api-key' ? 'ak-team' : 'ak-personal', keyType: body.keyType, name: body.name } }), { status: 200 })
     }
     if (u.endsWith('/api_keys')) {
       return new Response(JSON.stringify({ code: 200, data: [] }), { status: 200 })
@@ -328,6 +360,39 @@ const baseConfig = {
     return new Response('{}', { status: 404 })
   }
 
+  // Personal account excludes projectType: 2 and creates key with usageScene: 1, then exchanges PAT.
+  const indRes = await resolvePlanKey({
+    deployment: 'bigmodel',
+    planKind: 'individual-coding-plan',
+    account: {
+      deployment: 'bigmodel',
+      planKind: 'individual-coding-plan',
+      accountId: 'ind-1',
+      accountLabel: 'Ind',
+      accessToken: 'raw-tok',
+      zcodeJwt: 'jwt',
+      accessTokenExpiresAt: undefined,
+      jwtExpiresAt: undefined,
+      signedInAt: 100,
+    },
+    origins: { bigmodelApiOrigin: 'https://bigmodel.test', zaiApiOrigin: 'https://zai.test' },
+    clientVersion: '4.0.9',
+    requestTimeoutMs: 2_000,
+    signal: undefined,
+  })
+  check('4.3 Individual plan filters out projectType:2 and issues PAT with zcode clientVersion',
+    indRes.key === 'pat-1'
+    && indRes.scope === undefined
+    && patRequests[0]?.url === 'https://bigmodel.test/api/biz/v1/organization/org-team/projects/proj-personal/api_keys/ak-personal/access_tokens'
+    && patRequests[0]?.auth === 'Bearer raw-tok'
+    && patRequests[0]?.body?.clientType === 'zcode'
+    && patRequests[0]?.body?.clientVersion === '4.0.9'
+    && createdPayloads[0]?.body?.name === 'zcode-api-key'
+    && createdPayloads[0]?.body?.usageScene === 1,
+    { indRes, patRequests, createdPayloads })
+
+  createdPayloads.length = 0
+  patRequests.length = 0
   for (const dep of ['bigmodel', 'zai']) {
     const res = await resolvePlanKey({
       deployment: dep,
@@ -344,23 +409,66 @@ const baseConfig = {
         signedInAt: 100,
       },
       origins: { bigmodelApiOrigin: 'https://bigmodel.test', zaiApiOrigin: 'https://zai.test' },
+      clientVersion: '4.0.9',
       requestTimeoutMs: 2_000,
       signal: undefined,
     })
-    check(`4.3 ${dep} Team resolves key + preserves organizationName/projectName`,
-      res.key === 'ak-team.sec-123'
+    check(`4.3 ${dep} Team resolves PAT + preserves organizationName/projectName`,
+      res.key.startsWith('pat-')
       && res.scope?.organizationId === 'org-team'
       && res.scope?.projectId === 'proj-team'
       && res.scope?.organizationName === 'Acme Org'
-      && res.scope?.projectName === 'Core Project',
+      && res.scope?.projectName === 'Team Project',
       res)
   }
-  check('4.3 Both BigModel and Z.ai create zcode-team-api-key with keyType:2 & usageScene:CODING_PLAN',
+  check('4.3 Both BigModel and Z.ai create zcode-team-api-key with keyType:2 & usageScene:1 and exchange via POST access_tokens',
     createdPayloads.length === 2
-    && createdPayloads.every(p => p.body.name === 'zcode-team-api-key' && p.body.keyType === 2 && p.body.usageScene === 'CODING_PLAN'),
-    createdPayloads)
+    && createdPayloads.every(p => p.body.name === 'zcode-team-api-key' && p.body.keyType === 2 && p.body.usageScene === 1)
+    && patRequests.length === 2
+    && patRequests.every(p => p.body.clientType === 'zcode' && p.body.clientVersion === '4.0.9'),
+    { createdPayloads, patRequests })
 
-  // Verify refreshCredential() updates key and persists scope on stored record.
+  patDisabled = true
+  let disabledErr
+  try {
+    await resolvePlanKey({
+      deployment: 'bigmodel',
+      planKind: 'individual-coding-plan',
+      account: {
+        deployment: 'bigmodel',
+        planKind: 'individual-coding-plan',
+        accountId: 'ind-dis',
+        accountLabel: 'Dis',
+        accessToken: 'raw-tok',
+        zcodeJwt: 'jwt',
+        accessTokenExpiresAt: undefined,
+        jwtExpiresAt: undefined,
+        signedInAt: 100,
+      },
+      origins: { bigmodelApiOrigin: 'https://bigmodel.test', zaiApiOrigin: 'https://zai.test' },
+      requestTimeoutMs: 2_000,
+      signal: undefined,
+    })
+  } catch (error) {
+    disabledErr = error
+  }
+  patDisabled = false
+  check('4.3 enable:false rejects with zhipu-plan/no-plan instead of falling back',
+    disabledErr?.code === 'zhipu-plan/no-plan', disabledErr)
+
+  // Verify refreshCredential() updates PAT and persists planKeyExpiresAt + scope on stored record,
+  // and short-lived PAT near expiry refreshes automatically via planKeyFor() before calling monitor.
+  patLifetimeSec = 60
+  let quotaAuthSeen = ''
+  const prevFetchForAuto = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    if (u.includes('/api/monitor/usage/quota/limit')) {
+      quotaAuthSeen = init?.headers?.authorization ?? ''
+      return new Response(JSON.stringify({ success: true, data: { limits: [{ type: 'TIME_LIMIT', percentage: 10 }] } }), { status: 200 })
+    }
+    return await prevFetchForAuto(url, init)
+  }
   const hRef = makeHarnessContext({
     deployment: 'zai',
     planKind: 'team-coding-plan',
@@ -373,15 +481,94 @@ const baseConfig = {
   const fRef = await hRef.ctx.plugin(ZhipuPlanService, baseConfig)
   await tick(20)
   const refOut = await hRef.ctx.zhipuPlan.refreshCredential()
+  const mintedAfterRefresh = patIssueCount
+  const expectedFirstPat = `pat-${mintedAfterRefresh}`
+  // Because patLifetimeSec === 60 < PAT_REFRESH_LEAD_MS (120s), the next quota read must auto-refresh PAT!
+  patLifetimeSec = 3_600
+  await hRef.ctx.zhipuPlan.quota(new AbortController().signal)
+  const mintedAfterAuto = patIssueCount
+  const expectedAutoPat = `pat-${mintedAfterAuto}`
+  // Subsequent quota read with 3600s PAT must reuse cached PAT without extra /access_tokens call.
+  await hRef.ctx.zhipuPlan.quota(new AbortController().signal)
   const stAfter = await hRef.ctx.zhipuPlan.status()
-  check('4.3 refreshCredential stores fresh Z.ai Team key and scope metadata',
+  check('4.3 refreshCredential + short-TTL PAT auto-refresh in planKeyFor and reuse when fresh',
     refOut.accepted === true
-    && hRef.state.creds.get('DSH_ZHIPU_PLAN_KEY_ZAI') === 'ak-team.sec-123'
+    && expectedFirstPat !== expectedAutoPat
+    && mintedAfterAuto === mintedAfterRefresh + 1
+    && patIssueCount === mintedAfterAuto
+    && quotaAuthSeen === expectedAutoPat
+    && hRef.state.creds.get('DSH_ZHIPU_PLAN_KEY_ZAI') === expectedAutoPat
+    && typeof hRef.state.record?.payload?.planKeyExpiresAt === 'number'
     && stAfter.state === 'signed-in'
     && stAfter.account.organizationName === 'Acme Org'
-    && stAfter.account.projectName === 'Core Project',
-    { creds: [...hRef.state.creds.entries()], stAfter })
+    && stAfter.account.projectName === 'Team Project',
+    { expectedFirstPat, expectedAutoPat, patIssueCount, quotaAuthSeen, creds: [...hRef.state.creds.entries()], stAfter })
   await fRef.dispose()
+  globalThis.fetch = prevFetchForAuto
+  patLifetimeSec = 3_600
+
+  // Post-OAuth resolvePlanKey failure during beginLogin MUST transition loginState to 'failed' (never stuck 'waiting').
+  forcePatError = true
+  const hFail = makeHarnessContext(undefined)
+  let registeredFlow
+  hFail.ctx.authorization = {
+    registerFlow(flow) { registeredFlow = flow; return () => {} },
+    describe() { return { key: 'zhipu-plan/account' } },
+    async begin(req) {
+      const controller = new AbortController()
+      await registeredFlow.run({
+        signal: controller.signal,
+        notify: req.interaction.notify,
+        prompt: req.interaction.prompt,
+      })
+      return { status: 'authorized' }
+    },
+    cancel() {},
+  }
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    if (u.endsWith('/oauth/cli/init')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          flow_id: 'f1',
+          authorize_url: 'https://auth.example/f1',
+          expires_at: Math.floor(Date.now() / 1000) + 300,
+          poll_interval_sec: 1,
+        },
+      }), { status: 200 })
+    }
+    if (u.includes('/oauth/cli/poll')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          status: 'ready',
+          token: fakeJwt(FUTURE_EXP),
+          user: { user_id: 'u-fail', name: 'Fail User' },
+          bigmodel: { access_token: 'biz-tok' },
+        },
+      }), { status: 200 })
+    }
+    return await origFetch(url, init)
+  }
+  const fFail = await hFail.ctx.plugin(ZhipuPlanService, baseConfig)
+  await tick(20)
+  let loginErr
+  try {
+    await hFail.ctx.zhipuPlan.beginLogin('bigmodel', 'individual-coding-plan', new AbortController().signal)
+  } catch (error) {
+    loginErr = error
+  }
+  const stFail = hFail.ctx.zhipuPlan.loginState()
+  check('4.3 post-OAuth PAT failure transitions loginState to failed cleanly (never stuck waiting)',
+    loginErr !== undefined
+    && stFail.state === 'failed'
+    && typeof stFail.message === 'string'
+    && stFail.message.includes('接口不存在'),
+    { loginErr: String(loginErr), stFail })
+  forcePatError = false
+  await fFail.dispose()
 }
 
 // =========================================================================

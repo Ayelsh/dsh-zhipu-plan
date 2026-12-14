@@ -243,9 +243,15 @@ export class PlanQuotaStore {
         await this.refresh()
       }
     } catch (error) {
+      this.stopLoginPolling()
       const state = await this.transport.loadLoginState().catch((): PlanLoginState => ({ state: 'idle' }))
-      this.setState({ loginState: state })
-      if (state.state !== 'waiting') this.stopLoginPolling()
+      const fallbackMessage = error instanceof Error && error.message.trim() !== ''
+        ? error.message.trim()
+        : 'Sign-in failed'
+      const nextState: PlanLoginState = state.state === 'failed'
+        ? state
+        : { state: 'failed', message: fallbackMessage }
+      this.setState({ loginState: nextState })
       throw error
     }
   }
@@ -326,8 +332,9 @@ export class PlanQuotaStore {
 
   private startLoginPolling(): void {
     if (this.loginPollTimer !== undefined) return
-    this.loginPollTimer = setInterval(() => {
+    const timer = setInterval(() => {
       void this.transport.loadLoginState().then((state) => {
+        if (this.loginPollTimer !== timer) return
         this.setState({ loginState: state })
         if (state.state !== 'waiting') {
           this.stopLoginPolling()
@@ -337,6 +344,7 @@ export class PlanQuotaStore {
         }
       }).catch(() => {})
     }, POLL_INTERVAL_MS)
+    this.loginPollTimer = timer
   }
 
   private stopLoginPolling(): void {

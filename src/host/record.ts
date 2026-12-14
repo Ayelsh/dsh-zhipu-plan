@@ -51,6 +51,8 @@ export interface ZhipuPlanAccountPayload {
   readonly organizationName?: string
   /** Optional display name of the active project. */
   readonly projectName?: string
+  /** Resolved Project Access Token expiry as epoch milliseconds, when applicable. */
+  readonly planKeyExpiresAt?: number
   /** Epoch milliseconds when this account failed validation and needs re-authentication. */
   readonly invalidatedAt?: number
   /** When this record was written, epoch milliseconds. */
@@ -99,6 +101,7 @@ export function readAccountPayload(record: CredentialRecord | undefined): ZhipuP
   const signedInAt = optionalTime(fields.signedInAt)
   if (signedInAt === undefined) throw new Error('zhipu plan: the stored account has no sign-in time')
   const scope = organizationScope(fields)
+  const planKeyExpiresAt = optionalTime(fields.planKeyExpiresAt)
   const invalidatedAt = optionalTime(fields.invalidatedAt)
   return {
     deployment,
@@ -110,6 +113,7 @@ export function readAccountPayload(record: CredentialRecord | undefined): ZhipuP
     accessTokenExpiresAt: optionalTime(fields.accessTokenExpiresAt),
     jwtExpiresAt: optionalTime(fields.jwtExpiresAt),
     ...scope === undefined ? {} : scope,
+    ...planKeyExpiresAt === undefined ? {} : { planKeyExpiresAt },
     ...invalidatedAt === undefined ? {} : { invalidatedAt },
     signedInAt,
   }

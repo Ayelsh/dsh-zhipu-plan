@@ -218,4 +218,50 @@ unsubA()
 unsubB()
 store.dispose()
 
+// 5. Rejected beginLogin must never stay stuck in 'waiting' even if host returns 'waiting'.
+{
+  let resolveStalePoll
+  let pollCalls = 0
+  const errStore = new PlanQuotaStore({
+    loadAccount: async () => undefined,
+    loadStatus: async () => ({ state: 'signed-out' }),
+    beginLogin: async () => {
+      await new Promise(r => setTimeout(r, 1_100))
+      throw new Error('接口不存在: /api_keys/copy/123')
+    },
+    loadLoginState: async () => {
+      pollCalls += 1
+      if (pollCalls === 1) return { state: 'idle' }
+      if (pollCalls === 2) {
+        return await new Promise((resolvePromise) => {
+          resolveStalePoll = () => resolvePromise({ state: 'waiting', authorizeUrl: 'https://auth.example/late' })
+        })
+      }
+      return { state: 'waiting', authorizeUrl: 'https://auth.example/stuck' }
+    },
+    cancelLogin: async () => {},
+    logout: async () => {},
+    loadQuota: async () => ({ fetchedAt: Date.now(), stale: false, limits: [] }),
+    loadResetStatus: async () => ({ fiveHour: [], week: [], hasUnreadHistory: false }),
+    useReset: async () => {},
+    requestResetOpportunity: async () => ({ granted: false, nextTryAt: Date.now() + 60_000 }),
+    markResetHistoryRead: async () => {},
+  })
+  const unsub = errStore.subscribe(() => {})
+  await new Promise(r => setTimeout(r, 15))
+  let caught
+  try {
+    await errStore.beginLogin('bigmodel', 'individual-coding-plan')
+  } catch (error) {
+    caught = error
+  }
+  assert.ok(caught instanceof Error && caught.message.includes('接口不存在'))
+  assert.equal(errStore.getSnapshot().loginState.state, 'failed', 'beginLogin error must leave loginState as failed, not waiting')
+  resolveStalePoll?.({ state: 'waiting', authorizeUrl: 'https://auth.example/late' })
+  await new Promise(r => setTimeout(r, 30))
+  assert.equal(errStore.getSnapshot().loginState.state, 'failed', 'late stale poll response must not overwrite failed state')
+  unsub()
+  errStore.dispose()
+}
+
 console.log('QUOTA STORE SMOKE OK')

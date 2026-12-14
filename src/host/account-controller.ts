@@ -30,7 +30,20 @@ export interface AccountControllerConfig {
   readonly loginTimeoutMs: number
   readonly bigmodelApiOrigin: string
   readonly zaiApiOrigin: string
+  readonly zcodeAppVersion?: string
   readonly planKeyEnvs: { readonly bigmodel: string; readonly zai: string }
+}
+
+const PAT_REFRESH_LEAD_MS = 120_000
+
+function loginErrorMessage(error: unknown): string {
+  if (error instanceof LoginError || error instanceof PlanKeyError || error instanceof RemoteError) {
+    return error.message
+  }
+  if (error instanceof Error && error.message.trim() !== '') {
+    return error.message.trim()
+  }
+  return 'Authorization failed unexpectedly.'
 }
 
 /** The organization scope one stored account carries, when its plan is scoped to one. */
@@ -79,6 +92,7 @@ export function accountGrant(payload: ZhipuPlanAccountPayload): CredentialRecord
     projectId,
     organizationName,
     projectName,
+    planKeyExpiresAt,
     invalidatedAt,
     ...required
   } = payload
@@ -92,6 +106,7 @@ export function accountGrant(payload: ZhipuPlanAccountPayload): CredentialRecord
       ...projectId === undefined ? {} : { projectId },
       ...organizationName === undefined ? {} : { organizationName },
       ...projectName === undefined ? {} : { projectName },
+      ...planKeyExpiresAt === undefined ? {} : { planKeyExpiresAt },
       ...invalidatedAt === undefined ? {} : { invalidatedAt },
     },
   }
@@ -132,6 +147,8 @@ export class AccountController {
   private currentLoginState: ZhipuPlanLoginState = { state: 'idle' }
   private requestedDeployment: ZhipuPlanDeployment = 'zai'
   private requestedPlanKind: ZhipuPlanKind = 'individual-coding-plan'
+  private inflightPlanKeyRefresh: Promise<string> | undefined
+  private loginGeneration = 0
 
   constructor(deps: AccountControllerDeps) {
     this.deps = deps
@@ -224,16 +241,54 @@ export class AccountController {
     if (account.planKind === 'start-plan') return account.zcodeJwt
     const resolved = await this.deps.ctx.credentials.resolve(this.planKeyRef(account.deployment))
     const value = resolved?.value
-    if (value === undefined || value === '') {
-      throw zhipuPlanError('zhipu-plan/not-signed-in', 'no plan credential is stored; sign in again', { reason: 'no-plan-key' })
+    const hasValue = typeof value === 'string' && value !== ''
+    const expiresAt = account.planKeyExpiresAt
+    const now = this.now()
+    const needsRefresh = !hasValue || (expiresAt !== undefined && now >= expiresAt - PAT_REFRESH_LEAD_MS)
+    if (!needsRefresh) return value
+    try {
+      return await this.refreshStoredPlanKey(account)
+    } catch (error) {
+      // Proactive PAT refresh tolerates transient failures while the cached PAT is still within lifetime.
+      if (hasValue && (expiresAt === undefined || now < expiresAt)) {
+        return value
+      }
+      throw error
     }
-    return value
+  }
+
+  private refreshStoredPlanKey(account: ZhipuPlanAccountPayload): Promise<string> {
+    if (this.inflightPlanKeyRefresh !== undefined) return this.inflightPlanKeyRefresh
+    const pending = (async (): Promise<string> => {
+      const updated = await this.storePlanCredential(account)
+      await this.deps.ctx.credentials.modifyRecord(accountRecordKey(), (current) => {
+        const parsed = readAccountPayload(current)
+        if (parsed !== undefined && parsed.signedInAt !== account.signedInAt) return Promise.resolve(current)
+        return Promise.resolve(accountGrant(updated))
+      })
+      await this.deps.syncProviderRoutes().catch((error: unknown) => {
+        this.deps.ctx.logger.warn('zhipu-plan: route sync after PAT refresh failed: %s', error)
+      })
+      const refreshed = await this.deps.ctx.credentials.resolve(this.planKeyRef(account.deployment))
+      const value = refreshed?.value
+      if (typeof value !== 'string' || value === '') {
+        throw zhipuPlanError('zhipu-plan/not-signed-in', 'no plan credential is stored; sign in again', { reason: 'no-plan-key' })
+      }
+      return value
+    })().finally(() => {
+      if (this.inflightPlanKeyRefresh === pending) this.inflightPlanKeyRefresh = undefined
+    })
+    this.inflightPlanKeyRefresh = pending
+    return pending
   }
 
   async refreshCredential(): Promise<{ accepted: true }> {
     const account = await this.requireAccount()
     const refreshed = await this.storePlanCredential(account)
     await this.deps.ctx.credentials.modifyRecord(accountRecordKey(), () => Promise.resolve(accountGrant(refreshed)))
+    await this.deps.syncProviderRoutes().catch((error: unknown) => {
+      this.deps.ctx.logger.warn('zhipu-plan: route sync after credential refresh failed: %s', error)
+    })
     this.deps.onAccountStateChanged()
     return { accepted: true }
   }
@@ -256,19 +311,31 @@ export class AccountController {
     }
     this.requestedDeployment = deployment
     this.requestedPlanKind = planKind
+    const generation = ++this.loginGeneration
     this.currentLoginState = { state: 'waiting' }
-    const outcome = await authorization.begin({
-      key: accountRecordKey(),
-      interaction: {
-        notify: (notice) => {
-          this.currentLoginState = { state: 'waiting', ...notice.url === undefined ? {} : { authorizeUrl: notice.url } }
+    try {
+      const outcome = await authorization.begin({
+        key: accountRecordKey(),
+        interaction: {
+          notify: (notice) => {
+            if (generation === this.loginGeneration) {
+              this.currentLoginState = { state: 'waiting', ...notice.url === undefined ? {} : { authorizeUrl: notice.url } }
+            }
+          },
+          prompt: () => Promise.reject(new RemoteError('zhipu-plan/rejected', 'this sign-in asks no questions', { reason: 'no-prompt' })),
         },
-        prompt: () => Promise.reject(new RemoteError('zhipu-plan/rejected', 'this sign-in asks no questions', { reason: 'no-prompt' })),
-      },
-      signal,
-    })
-    this.currentLoginState = outcome.status === 'authorized' ? { state: 'signed-in' } : { state: 'idle' }
-    return { accepted: true }
+        signal,
+      })
+      if (generation === this.loginGeneration) {
+        this.currentLoginState = outcome.status === 'authorized' ? { state: 'signed-in' } : { state: 'idle' }
+      }
+      return { accepted: true }
+    } catch (error) {
+      if (generation === this.loginGeneration && this.currentLoginState.state === 'waiting') {
+        this.currentLoginState = signal.aborted ? { state: 'idle' } : { state: 'failed', message: loginErrorMessage(error) }
+      }
+      throw error
+    }
   }
 
   loginState(): ZhipuPlanLoginState {
@@ -277,6 +344,10 @@ export class AccountController {
 
   cancelLogin(): void {
     this.deps.ctx.authorization.cancel(accountRecordKey())
+    if (this.currentLoginState.state === 'waiting') {
+      this.loginGeneration += 1
+      this.currentLoginState = { state: 'idle' }
+    }
   }
 
   async logout(): Promise<void> {
@@ -300,9 +371,9 @@ export class AccountController {
     planKind: ZhipuPlanKind,
   ): Promise<void> {
     const config = this.deps.getConfig()
-    let ready: RelayPollReady
+    const generation = this.loginGeneration
     try {
-      ready = await runLoginAttempt({
+      const ready = await runLoginAttempt({
         relay: this.relay,
         deployment,
         pollToken: createPollToken(),
@@ -325,18 +396,22 @@ export class AccountController {
           })
         },
       })
+      if (session.signal.aborted) throw new Error('authorization cancelled')
+      const account = await this.storePlanCredential(accountPayloadFor(deployment, planKind, ready))
+      await this.deps.ctx.credentials.modifyRecord(accountRecordKey(), () => Promise.resolve(accountGrant(account)))
+      await this.deps.syncProviderRoutes()
+      this.deps.onAccountStateChanged()
+      if (generation === this.loginGeneration) {
+        this.currentLoginState = { state: 'signed-in' }
+      }
     } catch (error) {
-      if (session.signal.aborted) throw error
-      const message = error instanceof LoginError ? error.message : 'Authorization failed unexpectedly.'
-      this.currentLoginState = { state: 'failed', message }
+      if (generation === this.loginGeneration) {
+        this.currentLoginState = session.signal.aborted
+          ? { state: 'idle' }
+          : { state: 'failed', message: loginErrorMessage(error) }
+      }
       throw error
     }
-    if (session.signal.aborted) throw new Error('authorization cancelled')
-    const account = await this.storePlanCredential(accountPayloadFor(deployment, planKind, ready))
-    await this.deps.ctx.credentials.modifyRecord(accountRecordKey(), () => Promise.resolve(accountGrant(account)))
-    await this.deps.syncProviderRoutes()
-    this.deps.onAccountStateChanged()
-    this.currentLoginState = { state: 'signed-in' }
   }
 
   private async storePlanCredential(account: ZhipuPlanAccountPayload): Promise<ZhipuPlanAccountPayload> {
@@ -351,8 +426,10 @@ export class AccountController {
           bigmodelApiOrigin: config.bigmodelApiOrigin,
           zaiApiOrigin: config.zaiApiOrigin,
         },
+        ...config.zcodeAppVersion === undefined ? {} : { clientVersion: config.zcodeAppVersion },
         requestTimeoutMs: config.requestTimeoutMs,
         signal: undefined,
+        ...this.deps.now === undefined ? {} : { now: this.deps.now },
       })
     } catch (error) {
       if (error instanceof PlanKeyError) {
@@ -363,7 +440,12 @@ export class AccountController {
     await this.deps.ctx.credentials.set(this.planKeyRef(account.deployment), resolution.key)
     const previous = account.deployment === 'bigmodel' ? 'zai' : 'bigmodel'
     await this.deps.ctx.credentials.unset(this.planKeyRef(previous))
-    const clean: ZhipuPlanAccountPayload = { ...account, invalidatedAt: undefined }
-    return resolution.scope === undefined ? clean : { ...clean, ...resolution.scope }
+    const clean: ZhipuPlanAccountPayload = {
+      ...account,
+      invalidatedAt: undefined,
+      ...resolution.expiresAt === undefined ? {} : { planKeyExpiresAt: resolution.expiresAt },
+      ...resolution.scope === undefined ? {} : resolution.scope,
+    }
+    return clean
   }
 }

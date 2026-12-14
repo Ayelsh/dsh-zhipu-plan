@@ -12,7 +12,7 @@
  */
 
 import { useState, type ReactNode } from 'react'
-import { Button, writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PlanLocaleKey } from './locales.ts'
 import type { PlanAccount, PlanLoginState } from './plan-types.ts'
 import { styles } from './styles.ts'

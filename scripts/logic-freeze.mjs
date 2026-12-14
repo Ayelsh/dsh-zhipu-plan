@@ -21,15 +21,18 @@ import { fileURLToPath } from 'node:url'
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const CLIENT = join(ROOT, 'src', 'client')
 
-/** How many keys each dictionary carries; the restyle added and removed none. */
-const DICTIONARY_KEY_COUNT = 98
+/** How many keys each dictionary carries; keep in sync with `src/client/locales.ts`. */
+const DICTIONARY_KEY_COUNT = 140
 
 /** Every key the page is allowed to resolve, whether by literal or by table. */
 const DICTIONARY_KEYS = [
   'localNote', 'nav', 'planAccount', 'planAuthorizeHint', 'planCancel', 'planCopied', 'planCopy',
   'planDeployment', 'planDeploymentBigmodel', 'planDeploymentZai', 'planKind', 'planKindIndividual',
-  'planKindStart', 'planKindTeam', 'planPending', 'planSignIn', 'planSignInHint', 'planSignOut',
-  'planTokenExpired', 'planTokenExpiry', 'planWaiting', 'quotaFiveHour', 'quotaStale', 'quotaTitle',
+  'planKindStart', 'planKindTeam', 'planPending', 'planRefreshCredential', 'planRefreshDone',
+  'planRefreshFailed', 'planRefreshingCredential', 'planReSignIn', 'planSignIn', 'planSignInHint',
+  'planSignOut', 'planTeamScope', 'planTokenExpired', 'planTokenExpiry', 'planExpiredAlert', 'planWaiting',
+  'quotaBoosterCount', 'quotaBoosterExpires', 'quotaBoosterRemaining', 'quotaBoosterTitle',
+  'quotaFiveHour', 'quotaStale', 'quotaStartPlanExpires', 'quotaStartPlanRemaining', 'quotaTitle',
   'tabAccount', 'tabWeb',
   'quotaTools', 'quotaUpdatedAt', 'quotaWeekly', 'range30d', 'range7d', 'rangeAll', 'refresh', 'reset',
   'resetAriaFiveHour', 'resetAriaWeek', 'resetCompleted', 'resetCompletedAt', 'resetCountdown',
@@ -37,16 +40,26 @@ const DICTIONARY_KEYS = [
   'resetCountdownHoursOnly', 'resetCountdownMinutesSeconds', 'resetDialogFiveHour',
   'resetDialogRemaining', 'resetDialogResettable', 'resetDialogTitle', 'resetDialogWeek',
   'resetDoneFiveHour', 'resetDoneWeek', 'resetExpiresIn', 'resetExpiresInSoonest', 'resetFailed',
-  'resetItemCount', 'resetOpportunity', 'resetProcessing', 'resetUnavailable', 'subscription',
+  'resetItemCount', 'resetOpportunity', 'resetProcessing', 'resetProcessingFiveHour',
+  'resetProcessingWeek', 'resetUnavailable', 'subscription',
   'subscriptionAutoRenew', 'subscriptionCycle', 'subscriptionRenew', 'toolCalls', 'toolName',
   'unavailable', 'usageActiveDays', 'usageCacheHit', 'usageCalls', 'usageDecodeLite', 'usageDecodePro',
-  'usageDecodeSpeed', 'usageEmpty', 'usageFailed', 'usageLoading', 'usageModel', 'usageModels',
-  'usagePeakDay', 'usageShare', 'usageStreak', 'usageTitle', 'usageTokens', 'usageTools', 'usageUsageTime',
+  'usageDecodeSpeed', 'usageEmpty', 'usageFailed', 'usageLoading', 'usageMcpQuota', 'usageMcpRemaining',
+  'usageModel', 'usageModels', 'usageOffPeakRate', 'usagePeakDay', 'usageShare', 'usageStreak',
+  'usageTitle', 'usageTokens', 'usageTools', 'usageTotalCredits', 'usageUsageTime',
   'usageActivity',
   'backendHint', 'backendSearch', 'backendSearchHint', 'backendReader', 'backendReaderHint',
   'backendZread', 'backendZreadHint', 'backendPromptLanguage', 'backendPromptLanguageHint',
+  'backendToolLoading', 'backendToolLoadingHint',
   'backendFootnote', 'backendReadOnly', 'backendNotReady',
+  'backendNotReadySignedOut', 'backendNotReadyExpired', 'backendNotReadyCredential',
+  'backendManagerUnavailable', 'backendOpenAccount', 'backendConnectorsTitle',
+  'backendServerStateConnected', 'backendServerStateConnecting', 'backendServerStateFailed',
+  'backendServerStateDisabled', 'backendServerStateInactive',
+  'backendServerStateAwaitingCredential', 'backendServerStateAwaitingOauth', 'backendServerStateUnavailable',
   'backendLoadFailed', 'backendSaveFailed',
+  'composerCancelReset', 'composerConfirmReset', 'composerLoading', 'composerOpenSettings',
+  'composerQuotaExpired', 'composerQuotaTooltip', 'composerResetGrantBadge',
 ]
 
 /** Identifiers the restyle must not have renamed, dropped, or replaced. */

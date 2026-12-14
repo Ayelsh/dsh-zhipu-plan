@@ -32,7 +32,12 @@ export interface PlanKeyResolution {
    * whose monitor reads must name the project the key belongs to; individual
    * keys are account-wide and carry no scope.
    */
-  readonly scope?: { readonly organizationId: string; readonly projectId: string }
+  readonly scope?: {
+    readonly organizationId: string
+    readonly projectId: string
+    readonly organizationName?: string
+    readonly projectName?: string
+  }
 }
 
 /** Inputs for one resolution. */
@@ -146,6 +151,8 @@ async function callBiz<T>(
 function pickOrgAndProject(customerInfo: { readonly organizations?: readonly RemoteOrganization[] } | null): {
   organizationId: string
   projectId: string
+  organizationName?: string
+  projectName?: string
 } {
   const organizations = customerInfo?.organizations ?? []
   const organization = organizations.find(entry => typeof entry.organizationName === 'string' && entry.organizationName.includes(DEFAULT_ORG_NAME)) ?? organizations[0]
@@ -156,7 +163,14 @@ function pickOrgAndProject(customerInfo: { readonly organizations?: readonly Rem
   if (organizationId === undefined || projectId === undefined) {
     throw new PlanKeyError('zhipu-plan/missing-org-project', 'no organization and project could be resolved for this account')
   }
-  return { organizationId, projectId }
+  const organizationName = readString(organization?.organizationName)
+  const projectName = readString(project?.projectName)
+  return {
+    organizationId,
+    projectId,
+    ...organizationName === undefined ? {} : { organizationName },
+    ...projectName === undefined ? {} : { projectName },
+  }
 }
 
 /** Business headers for one authorization style, plus the team context when given. */
@@ -191,7 +205,7 @@ async function ensureProjectKey(input: {
   const usable = listed.find(entry =>
     entry.name === keyName && (!teamKeyType || entry.keyType === TEAM_KEY_TYPE) && readString(entry.apiKey) !== undefined)
   const summary = usable ?? await callBiz<RemoteApiKeySummary>(listUrl, headers, requestTimeoutMs, signal, JSON.stringify(
-    teamKeyType ? { name: keyName, keyType: TEAM_KEY_TYPE } : { name: keyName },
+    teamKeyType ? { name: keyName, keyType: TEAM_KEY_TYPE, usageScene: 'CODING_PLAN' } : { name: keyName },
   ))
   const apiKey = readString(summary.apiKey)
   if (apiKey === undefined) {
@@ -284,8 +298,8 @@ export async function resolvePlanKey(input: ResolvePlanKeyInput): Promise<PlanKe
     origin: origins.zaiApiOrigin,
     location,
     headers: bizHeaders(`Bearer ${bizToken}`, team ? location : undefined),
-    keyName: INDIVIDUAL_KEY_NAME,
-    teamKeyType: false,
+    keyName: team ? TEAM_KEY_NAME : INDIVIDUAL_KEY_NAME,
+    teamKeyType: team,
     requireSecret: true,
     requestTimeoutMs,
     signal,

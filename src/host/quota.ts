@@ -12,6 +12,7 @@
  * @module dsh-zhipu-plan/host/quota
  */
 
+import { UpstreamResponseError } from './token-health.ts'
 import type { PlanQuotaLimit, ZhipuPlanDeployment } from './types.ts'
 
 interface QuotaEnvelope {
@@ -152,18 +153,22 @@ export async function fetchQuota(input: FetchQuotaInput): Promise<{ readonly lev
     ? '/api/monitor/usage/quota/limit'
     : '/api/monitor/usage/quota/limit?type=2'
   const response = await fetch(`${input.monitorOrigin}${path}`, {
-    headers: { Authorization: `Bearer ${input.planKey}`, ...scopeHeaders(input.scope) },
+    headers: { authorization: input.planKey, ...scopeHeaders(input.scope) },
     signal: composed,
   })
   const text = await response.text()
-  // A refusal is not always the envelope: a gateway answers plain text, so the
-  // status is graded before anything is parsed.
+  // The refusal is not always an envelope: a gateway answers plain text, so the
+  // status is checked before anything is parsed.
   if (!response.ok) {
-    throw new Error(`the plan monitor refused the request (HTTP ${String(response.status)})`)
+    throw new UpstreamResponseError(`the plan monitor refused the request (HTTP ${String(response.status)})`, response.status, text)
+  }
+  if (text.trim() === '') {
+    throw new UpstreamResponseError('the plan monitor returned an empty response', response.status, text)
   }
   const envelope = JSON.parse(text) as QuotaEnvelope
+  const code = typeof envelope['code'] === 'number' ? envelope['code'] : undefined
   if (envelope['success'] === false) {
-    throw new Error(`the plan monitor refused the request (HTTP ${String(response.status)})`)
+    throw new UpstreamResponseError(`the plan monitor refused the request (HTTP ${String(response.status)})`, response.status, text, code)
   }
   return parseQuotaPayload(envelope['data'])
 }

@@ -47,6 +47,12 @@ export interface ZhipuPlanAccountPayload {
   readonly organizationId?: string
   /** Project the resolved plan key belongs to; present exactly when {@link organizationId} is. */
   readonly projectId?: string
+  /** Optional display name of the active organization. */
+  readonly organizationName?: string
+  /** Optional display name of the active project. */
+  readonly projectName?: string
+  /** Epoch milliseconds when this account failed validation and needs re-authentication. */
+  readonly invalidatedAt?: number
   /** When this record was written, epoch milliseconds. */
   readonly signedInAt: number
 }
@@ -93,6 +99,7 @@ export function readAccountPayload(record: CredentialRecord | undefined): ZhipuP
   const signedInAt = optionalTime(fields.signedInAt)
   if (signedInAt === undefined) throw new Error('zhipu plan: the stored account has no sign-in time')
   const scope = organizationScope(fields)
+  const invalidatedAt = optionalTime(fields.invalidatedAt)
   return {
     deployment,
     planKind,
@@ -103,6 +110,7 @@ export function readAccountPayload(record: CredentialRecord | undefined): ZhipuP
     accessTokenExpiresAt: optionalTime(fields.accessTokenExpiresAt),
     jwtExpiresAt: optionalTime(fields.jwtExpiresAt),
     ...scope === undefined ? {} : scope,
+    ...invalidatedAt === undefined ? {} : { invalidatedAt },
     signedInAt,
   }
 }
@@ -110,8 +118,13 @@ export function readAccountPayload(record: CredentialRecord | undefined): ZhipuP
 /** The stored organization/project pair; both fields must be present and non-empty. */
 function organizationScope(
   fields: Record<string, unknown>,
-): { readonly organizationId: string; readonly projectId: string } | undefined {
-  const { organizationId, projectId } = fields
+): {
+  readonly organizationId: string
+  readonly projectId: string
+  readonly organizationName?: string
+  readonly projectName?: string
+} | undefined {
+  const { organizationId, projectId, organizationName, projectName } = fields
   if (organizationId === undefined && projectId === undefined) return undefined
   if (typeof organizationId !== 'string' || organizationId === '') {
     throw new Error('zhipu plan: the stored account names an organization without an id')
@@ -119,5 +132,10 @@ function organizationScope(
   if (typeof projectId !== 'string' || projectId === '') {
     throw new Error('zhipu plan: the stored account names a project without an id')
   }
-  return { organizationId, projectId }
+  return {
+    organizationId,
+    projectId,
+    ...(typeof organizationName === 'string' && organizationName !== '' ? { organizationName } : {}),
+    ...(typeof projectName === 'string' && projectName !== '' ? { projectName } : {}),
+  }
 }

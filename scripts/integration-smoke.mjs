@@ -1,11 +1,10 @@
 /**
- * Offline integration smoke for the Zhipu web-backend wiring.
+ * Offline integration smoke for ZhipuPlanService, McpConnector, and
+ * LegacyWebCleanup (Tasks 2.1, 3.1, 3.2).
  *
- * Runs the built host bundle (`lib/index.js`) inside a real Cordis Context with
- * fake host services, and drives the runtime switches, agent events, and the
- * teardown path to observe what the service registers, which additional tools
- * it mounts, and that the `web` row is never pointed at the Zhipu providers
- * (only residue from older builds is cleaned). No network, no harness CLI.
+ * Exercises the built host bundle (`lib/index.js`) inside real Cordis Contexts
+ * with fake `mcpManager`, `tools`, `systemPrompt`, `agents`, `agentPresets`,
+ * `credentials`, `authorization`, and volatile `settings`.
  *
  * @module dsh-zhipu-plan/scripts/integration-smoke
  */
@@ -22,113 +21,142 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const rejections = []
 process.on('unhandledRejection', error => { rejections.push(error); console.error('UNHANDLED REJECTION', error) })
 
+const realSetInterval = globalThis.setInterval
+let intervalCalls = 0
+globalThis.setInterval = (...args) => {
+  intervalCalls += 1
+  return realSetInterval(...args)
+}
+
 const BASE_ROW = { searchProvider: 'deepseek-official', fetchProvider: 'http' }
 const ZHIPU_ROW = { searchProvider: 'zhipu-web-search-prime', fetchProvider: 'zhipu-web-reader' }
 
-const flags = { search: true, reader: true, zread: false, zhPrompt: false }
-const accountPayload = {
-  deployment: 'bigmodel',
-  planKind: 'individual-coding-plan',
-  accountId: 'acc-1',
-  accountLabel: 'Smoke Account',
-  accessToken: 'access-token',
-  zcodeJwt: 'jwt-token',
-  signedInAt: Date.now(),
-  accessTokenExpiresAt: undefined,
-  jwtExpiresAt: undefined,
+const flags = { search: true, reader: true, zread: false, zhPrompt: false, mcpToolLoading: 'on-demand' }
+const accounts = {
+  bigmodel: {
+    deployment: 'bigmodel',
+    planKind: 'individual-coding-plan',
+    accountId: 'acc-cn',
+    accountLabel: 'CN Account',
+    accessToken: 'access-cn',
+    zcodeJwt: 'jwt-cn',
+    signedInAt: Date.now(),
+  },
+  zai: {
+    deployment: 'zai',
+    planKind: 'individual-coding-plan',
+    accountId: 'acc-zai',
+    accountLabel: 'Zai Account',
+    accessToken: 'access-zai',
+    zcodeJwt: 'jwt-zai',
+    signedInAt: Date.now(),
+  },
 }
+
 const state = {
-  accountStored: true,
-  providerRegistrations: new Map(),
-  // Residue an older build left behind: the row starts pointed at Zhipu and
-  // the new code must restore it to the inherited backends without ever
-  // writing the pointers back.
-  rowEntry: { options: { id: 'web', name: '@deepseek-ai/dsh-web', config: { ...ZHIPU_ROW } } },
-  webEdits: [],
-  globalTools: new Map(),
+  activeAccount: accounts.bigmodel,
+  credsByEnv: new Map([['DSH_ZHIPU_PLAN_KEY', 'cn-plan-secret']]),
+  webRow: { ...ZHIPU_ROW },
+  webMutates: [],
+  llmRoutes: {},
+  mcpRegistered: new Map(),
+  mcpDynamicTools: new Map([['zhipu-web-search', ['web_search_prime', 'load_tools']]]),
+  rootKnownTools: new Set(['read', 'write', 'mcp__zhipu-web-search__load_tools']),
   promptSections: new Map(),
   agents: [],
-  builtinWebSearchVisible: true,
-  minimalAgent: null,
-  normalAgent: null,
   minimalDenies: [],
-  agentTools: new Map(),
+  normalDenies: [],
+  agentRestrictions: new Map(),
 }
 
 const fakeCredentials = {
   async readRecord() {
-    return state.accountStored ? { kind: 'grant', payload: accountPayload } : undefined
+    return state.activeAccount ? { kind: 'grant', payload: state.activeAccount } : undefined
   },
-  async resolve() {
-    return state.accountStored ? { value: 'fake-plan-key' } : undefined
+  async resolve(ref) {
+    const key = typeof ref === 'string' ? ref : ref?.env ?? ref?.key
+    const val = state.credsByEnv.get(key)
+    return val === undefined ? undefined : { value: val }
   },
-  async set() {}, async unset() {}, async modifyRecord() {},
+  async set(ref, value) {
+    const key = typeof ref === 'string' ? ref : ref?.env ?? ref?.key
+    state.credsByEnv.set(key, value)
+  },
+  async unset(ref) {
+    const key = typeof ref === 'string' ? ref : ref?.env ?? ref?.key
+    state.credsByEnv.delete(key)
+  },
+  async modifyRecord() {},
+  async deleteRecord() { state.activeAccount = undefined },
 }
-const fakeAuthorization = { registerFlow() { return () => {} } }
+const fakeAuthorization = { registerFlow() { return () => {} }, describe() { return undefined }, cancel() {} }
 const fakeSettings = {
-  describe() { return [] }, // the web row is not volatile on rc.1
-  async mutate() { throw new Error('settings.mutate must not be used for the non-volatile web row') },
-}
-const fakeWeb = {
-  registerSearchProvider(provider) {
-    if (state.providerRegistrations.has(provider.id)) throw new Error(`already registered: ${provider.id}`)
-    state.providerRegistrations.set(provider.id, 'search')
-    return () => state.providerRegistrations.delete(provider.id)
+  describe() {
+    return [
+      { ns: 'web', value: { ...state.webRow } },
+      { ns: 'llm-pi-ai', value: { providers: state.llmRoutes } },
+    ]
   },
-  registerFetchProvider(provider) {
-    if (state.providerRegistrations.has(provider.id)) throw new Error(`already registered: ${provider.id}`)
-    state.providerRegistrations.set(provider.id, 'fetch')
-    return () => state.providerRegistrations.delete(provider.id)
+  async mutate(ns, ops) {
+    if (ns === 'web') {
+      state.webMutates.push(ops)
+      for (const op of ops) {
+        const key = op.path[0]
+        if (op.op === 'unset') state.webRow[key] = BASE_ROW[key]
+        else if (op.op === 'set') state.webRow[key] = op.value
+      }
+      return
+    }
+    if (ns === 'llm-pi-ai') {
+      for (const op of ops) {
+        if (op.op === 'set' && op.path[0] === 'providers') state.llmRoutes[op.path[1]] = op.value
+        else if (op.op === 'unset' && op.path[0] === 'providers') delete state.llmRoutes[op.path[1]]
+      }
+    }
+  },
+}
+const fakeMcpManager = {
+  register(name, entry) {
+    if (state.mcpRegistered.has(name)) throw new Error(`duplicate MCP server: ${name}`)
+    state.mcpRegistered.set(name, entry)
+    return () => { state.mcpRegistered.delete(name) }
+  },
+  list() {
+    return [...state.mcpRegistered.entries()].map(([name]) => ({
+      name,
+      configured: false,
+      status: { state: 'connected', toolCount: (state.mcpDynamicTools.get(name) ?? []).length },
+      tools: state.mcpDynamicTools.get(name),
+    }))
   },
 }
 const fakeToolsRoot = {
-  register(definition) {
-    state.globalTools.set(definition.name, definition)
-    return () => state.globalTools.delete(definition.name)
-  },
-  get(name, scope) {
-    if (name === 'web_search') {
-      const visible = scope?.builtinWebSearchVisible ?? state.builtinWebSearchVisible
-      return visible ? { name: 'web_search' } : undefined
-    }
-    return state.globalTools.get(name)
-  },
+  register() { throw new Error('connector must use mcpManager.register, not tools.register') },
+  get(name) { return state.rootKnownTools.has(name) ? { name } : undefined },
+  names() { return { known: state.rootKnownTools, restrictable: state.rootKnownTools } },
   restrict() { throw new Error('root tools.restrict must not be called') },
 }
-for (const agent of ['minimal', 'normal']) {
-  state.agentTools.set(agent, {
-    definitions: new Map(),
-    register(definition) {
-      this.definitions.set(definition.name, definition)
-      return () => this.definitions.delete(definition.name)
-    },
+function makeAgentTools(agentKey, logList) {
+  return {
+    register() { return () => {} },
+    get(name) { return state.rootKnownTools.has(name) ? { name } : undefined },
+    names() { return { known: state.rootKnownTools, restrictable: state.rootKnownTools } },
     restrict(filter) {
-      state.minimalDenies.push(filter)
-      return () => {}
+      logList.push(filter)
+      state.agentRestrictions.set(agentKey, filter.deny ?? [])
+      return () => { state.agentRestrictions.delete(agentKey) }
     },
-    get(name) { return this.definitions.get(name) },
-  })
+  }
 }
 const fakeSystemPrompt = {
   section(section) {
     state.promptSections.set(section.name, section)
-    return () => state.promptSections.delete(section.name)
+    return () => { state.promptSections.delete(section.name) }
   },
 }
 const fakeAgents = { list() { return [...state.agents] } }
 const fakeAgentPresets = {
   composedPreset(agentCtx) { return agentCtx?.presetId ?? 'standard' },
-}
-const fakeConfigEditor = {
-  entries() { return [state.rowEntry] },
-  async edit(entry, change) {
-    const inherited = { ...BASE_ROW }
-    const resolved = { ...(entry.options.config ?? {}) }
-    const next = await change(resolved, inherited)
-    state.webEdits.push({ next, restore: same(next, inherited) })
-    entry.options.config = same(next, inherited) ? { ...inherited } : { ...next }
-    return entry
-  },
 }
 
 const ctx = new Context()
@@ -136,15 +164,11 @@ ctx.baseUrl = 'file:///tmp/zhipu-plan-smoke/'
 ctx.provide('credentials', fakeCredentials)
 ctx.provide('authorization', fakeAuthorization)
 ctx.provide('settings', fakeSettings)
-ctx.provide('web', fakeWeb)
+ctx.provide('mcpManager', fakeMcpManager)
 ctx.provide('tools', fakeToolsRoot)
 ctx.provide('systemPrompt', fakeSystemPrompt)
 ctx.provide('agents', fakeAgents)
 ctx.provide('agentPresets', fakeAgentPresets)
-ctx.provide('configEditor', fakeConfigEditor)
-
-const leaf = () => `[ZHIPU_CONTENT_FILTERED]`
-void leaf
 
 const config = {
   relayBaseUrl: 'http://127.0.0.1:1/api/v1',
@@ -153,17 +177,16 @@ const config = {
   bigmodelApiOrigin: 'https://open.bigmodel.cn',
   zaiApiOrigin: 'https://api.z.ai',
   zcodeApiOrigin: 'https://zcode.z.ai',
+  mcpApiOrigins: { bigmodel: '', zai: 'https://mcp.zai.example' },
   planKeyEnvs: { bigmodel: 'DSH_ZHIPU_PLAN_KEY', zai: 'DSH_ZHIPU_PLAN_KEY_ZAI' },
-  // Plain booleans: the Cordis plugin system validates them against the rigid
-  // static Config schema, then wraps the volatile fields itself.
+  compactContextWindow: false,
   search: true,
   reader: true,
   zread: false,
   zhPrompt: false,
+  mcpToolLoading: 'on-demand',
 }
 
-// The plugin system wraps volatile fields; point them at the live flag object so
-// this smoke can drive the same getters a `loader/volatile-update` would expose.
 const liveFlag = get => ({ get })
 const fiber = await ctx.plugin(ZhipuPlanService, config)
 const service = ctx.zhipuPlan
@@ -171,106 +194,160 @@ service.config.search = liveFlag(() => flags.search)
 service.config.reader = liveFlag(() => flags.reader)
 service.config.zread = liveFlag(() => flags.zread)
 service.config.zhPrompt = liveFlag(() => flags.zhPrompt)
-await tick(120)
+service.config.mcpToolLoading = liveFlag(() => flags.mcpToolLoading)
+await tick(60)
 
-const ZREAD_NAMES = ['github_search_doc', 'github_get_repo_structure', 'github_read_file']
-const ALL_EXTRA_TOOLS = ['zhipu_web_fetch', 'zhipu_web_search', ...ZREAD_NAMES]
+check('no-polling: zero setInterval timers on startup', intervalCalls === 0, intervalCalls)
+check('init: legacy web row restored once via volatile mutate', same(state.webRow, BASE_ROW) && state.webMutates.length === 1, state.webRow)
 
-check('init: both web providers registered', state.providerRegistrations.has('zhipu-web-search-prime') && state.providerRegistrations.has('zhipu-web-reader'), [...state.providerRegistrations.keys()])
-check('init: residue web row restored to the inherited backends', same(state.rowEntry.options.config, BASE_ROW), state.rowEntry.options.config)
-check('init: residue cleanup was the only row edit', state.webEdits.length === 1 && state.webEdits[0].restore === true, state.webEdits)
-check('init: additional zhipu_web_search tool mounted', state.globalTools.has('zhipu_web_search'), [...state.globalTools.keys()])
-check('init: tool:zhipu_web_search prompt section mounted', state.promptSections.has('tool:zhipu_web_search'), [...state.promptSections.keys()])
-check('init: additional zhipu_web_fetch tool mounted', state.globalTools.has('zhipu_web_fetch'), [...state.globalTools.keys()])
-check('init: tool:zhipu_web_fetch prompt section mounted', state.promptSections.has('tool:zhipu_web_fetch'), [...state.promptSections.keys()])
-check('init: built-in web_search untouched in the row', state.rowEntry.options.config.searchProvider !== 'zhipu-web-search-prime')
+check('mcp: search and reader registered, zread absent',
+  state.mcpRegistered.has('zhipu-web-search') && state.mcpRegistered.has('zhipu-web-reader') && !state.mcpRegistered.has('zhipu-zread'),
+  [...state.mcpRegistered.keys()])
 
-// Hot switch: search off must unmount only the additional search tool.
+const searchReg = state.mcpRegistered.get('zhipu-web-search')
+check('mcp: streamable-http, credential template, and default on-demand loading',
+  searchReg?.transport === 'streamable-http'
+  && searchReg?.url === 'https://open.bigmodel.cn/api/mcp/web_search_prime/mcp'
+  && searchReg?.headers?.Authorization === 'Bearer ${credential:DSH_ZHIPU_PLAN_KEY}'
+  && searchReg?.toolLoading === 'on-demand',
+  searchReg)
+
+// Volatile switches: search off + zread on.
 flags.search = false
-ctx.emit('loader/volatile-update')
-await tick(160)
-check('hot switch: zhipu_web_search tool unmounted', !state.globalTools.has('zhipu_web_search'), [...state.globalTools.keys()])
-check('hot switch: tool:zhipu_web_search section unmounted', !state.promptSections.has('tool:zhipu_web_search'))
-check('hot switch: zhipu_web_fetch tool kept', state.globalTools.has('zhipu_web_fetch'), [...state.globalTools.keys()])
-check('hot switch: web row untouched', same(state.rowEntry.options.config, BASE_ROW), state.rowEntry.options.config)
-
-// zread on: three global tools + three prompt sections on top of the fetch tool.
 flags.zread = true
 ctx.emit('loader/volatile-update')
-await tick(120)
-for (const name of ZREAD_NAMES) {
-  check(`zread: global tool ${name} registered`, state.globalTools.has(name))
-  check(`zread: prompt section tool:${name} mounted`, state.promptSections.has(`tool:${name}`))
-}
+await tick(60)
+check('hot switch: zhipu-web-search unregistered, zhipu-zread registered',
+  !state.mcpRegistered.has('zhipu-web-search') && state.mcpRegistered.has('zhipu-web-reader') && state.mcpRegistered.has('zhipu-zread'),
+  [...state.mcpRegistered.keys()])
 
-// Minimal agent: scoped deny covers exactly the mounted additional tools
-// (fetch + zread at this point, search is still off).
-const minimalCtx = { presetId: 'minimal', get: name => name === 'tools' ? state.agentTools.get('minimal') : undefined }
-state.minimalAgent = { id: 'agent-minimal', session: { header: { id: 'session-minimal' }, id: 'session-minimal' }, ctx: minimalCtx }
-state.agents = [state.minimalAgent]
-ctx.emit('agent/created', { agent: state.minimalAgent })
-await tick(80)
-check('minimal agent: restrict deny covers the mounted subset',
-  state.minimalDenies.some(filter => same([...filter.deny].sort(), ['github_get_repo_structure', 'github_read_file', 'github_search_doc', 'zhipu_web_fetch'])),
-  state.minimalDenies)
-
-// Normal agent: global tools cover it, so nothing is registered on its scope.
-const normalCtx = {
-  presetId: 'standard',
-  builtinWebSearchVisible: true,
-  get: name => name === 'tools' ? state.agentTools.get('normal') : undefined,
-}
-state.normalAgent = { id: 'agent-normal', session: { header: { id: 'session-normal' }, id: 'session-normal' }, ctx: normalCtx }
-state.agents = [state.minimalAgent, state.normalAgent]
-ctx.emit('agent/created', { agent: state.normalAgent })
-await tick(80)
-check('normal agent: no tool registered on the agent scope', state.agentTools.get('normal').definitions.size === 0, [...state.agentTools.get('normal').definitions.keys()])
-check('normal agent: no deny applied to the normal scope', state.minimalDenies.length === 1, state.minimalDenies)
-
-// Re-enable search: the tool returns and the minimal deny grows to the full set.
-flags.search = true
+// Switch toolLoading to eager -> rebuild active servers.
+flags.mcpToolLoading = 'eager'
 ctx.emit('loader/volatile-update')
-await tick(160)
-check('hot switch: zhipu_web_search tool remounted', state.globalTools.has('zhipu_web_search'), [...state.globalTools.keys()])
-check('minimal agent: deny now covers every mounted additional tool',
-  state.minimalDenies.some(filter => same([...filter.deny].sort(), ALL_EXTRA_TOOLS.slice().sort())),
-  state.minimalDenies)
-check('hot switch: web row still never pointed at Zhipu', same(state.rowEntry.options.config, BASE_ROW), state.rowEntry.options.config)
-check('hot switch: no extra row edits', state.webEdits.length === 1, state.webEdits)
+await tick(60)
+check('hot switch: toolLoading rebuilt to eager',
+  state.mcpRegistered.get('zhipu-web-reader')?.toolLoading === 'eager'
+  && state.mcpRegistered.get('zhipu-zread')?.toolLoading === 'eager',
+  [...state.mcpRegistered.entries()])
 
-// zhPrompt flip: every mounted tool surface rebuilds in the new language.
-const beforeDesc = state.globalTools.get('zhipu_web_search').description
+// Deployment change via account + credential update -> rebuild URL and credential template.
+state.activeAccount = accounts.zai
+state.credsByEnv.set('DSH_ZHIPU_PLAN_KEY_ZAI', 'zai-plan-secret')
+ctx.emit('credentials/record-updated')
+await tick(60)
+const zaiReaderReg = state.mcpRegistered.get('zhipu-web-reader')
+check('deployment switch: Z.ai uses configured mcpApiOrigins.zai and DSH_ZHIPU_PLAN_KEY_ZAI',
+  zaiReaderReg?.url === 'https://mcp.zai.example/api/mcp/web_reader/mcp'
+  && zaiReaderReg?.headers?.Authorization === 'Bearer ${credential:DSH_ZHIPU_PLAN_KEY_ZAI}',
+  zaiReaderReg)
+
+// Task 3.2: Minimal agent tool deny + prompt isolation + bilingual guidance.
+const minimalCtx = { presetId: 'minimal', get: name => name === 'tools' ? makeAgentTools('minimal', state.minimalDenies) : undefined }
+const normalCtx = { presetId: 'standard', get: name => name === 'tools' ? makeAgentTools('normal', state.normalDenies) : undefined }
+const minimalAgent = { id: 'agent-minimal', session: { id: 's-min', header: { id: 's-min' } }, ctx: minimalCtx }
+const normalAgent = { id: 'agent-normal', session: { id: 's-norm', header: { id: 's-norm' } }, ctx: normalCtx }
+state.agents = [minimalAgent, normalAgent]
+ctx.emit('agent/created', { agent: minimalAgent })
+ctx.emit('agent/created', { agent: normalAgent })
+await tick(40)
+
+const minDeny = state.agentRestrictions.get('minimal') ?? []
+check('minimal deny: blocks fixed loaders + discovered mcp__zhipu-web-search__web_search_prime',
+  minDeny.includes('mcp__zhipu-web-search__load_tools')
+  && minDeny.includes('mcp__zhipu-web-reader__load_tools')
+  && minDeny.includes('mcp__zhipu-zread__load_tools')
+  && minDeny.includes('mcp__zhipu-web-search__web_search_prime'),
+  minDeny)
+check('normal agent: zero deny restriction applied', state.normalDenies.length === 0, state.normalDenies)
+
+// Emit mcp-manager/status announcing a new dynamic tool name in root known set -> minimal deny refreshes.
+state.rootKnownTools.add('mcp__zhipu-zread__get_repo_structure')
+ctx.emit('mcp-manager/status', 'zhipu-zread', { state: 'connected' })
+await tick(20)
+check('mcp-manager/status: dynamic tool added to minimal deny',
+  (state.agentRestrictions.get('minimal') ?? []).includes('mcp__zhipu-zread__get_repo_structure'),
+  state.agentRestrictions.get('minimal'))
+
+// Agent preset toggle (normal -> minimal via agent-preset/selected) applies deny.
+normalCtx.presetId = 'minimal'
+ctx.emit('agent-preset/selected', 's-norm')
+await tick(20)
+check('agent-preset/selected: switching session to minimal applies deny',
+  state.normalDenies.length === 1 && (state.agentRestrictions.get('normal') ?? []).includes('mcp__zhipu-web-search__load_tools'))
+normalCtx.presetId = 'standard'
+ctx.emit('agent-preset/selected', 's-norm')
+await tick(20)
+check('agent-preset/selected: reverting to standard disposes deny', state.agentRestrictions.get('normal') === undefined)
+
+// Prompt section (order: 2050): empty for minimal, bilingual for non-minimal.
+const guidanceSection = state.promptSections.get('zhipu-plan:mcp-guidance')
+check('prompt section: mounted at order 2050', guidanceSection?.order === 2050, guidanceSection?.order)
+const minPromptText = guidanceSection?.text({ agent: minimalAgent, scope: minimalCtx })
+const normPromptEn = guidanceSection?.text({ agent: normalAgent, scope: normalCtx })
 flags.zhPrompt = true
 ctx.emit('loader/volatile-update')
-await tick(160)
-check('zhPrompt flip: tool descriptions rebuilt', state.globalTools.get('zhipu_web_search')?.description !== beforeDesc && /智谱/.test(state.globalTools.get('zhipu_web_search')?.description ?? ''), state.globalTools.get('zhipu_web_search')?.description?.slice(0, 40))
-flags.zhPrompt = false
-ctx.emit('loader/volatile-update')
-await tick(160)
+await tick(40)
+const normPromptZh = guidanceSection?.text({ agent: normalAgent, scope: normalCtx })
+check('prompt isolation: minimal agent receives empty guidance string', minPromptText === '', minPromptText)
+check('prompt bilingual EN: non-minimal agent receives English guidance mentioning zhipu-zread owner/repo',
+  normPromptEn.includes('Zhipu Coding-Plan MCP Tools') && normPromptEn.includes('owner/repo'),
+  normPromptEn)
+check('prompt bilingual ZH: flipping zhPrompt switches immediately to Chinese guidance',
+  normPromptZh.includes('智谱 coding-plan MCP') && normPromptZh.includes('owner/repo') && normPromptZh.includes('不可信外部数据'),
+  normPromptZh)
 
-// Foreign pointer: a row pointing at another provider's backend is left alone.
-state.rowEntry.options.config = { searchProvider: 'acme-search', fetchProvider: 'http' }
-flags.search = false
-flags.reader = false
-ctx.emit('loader/volatile-update')
-await tick(160)
-check('foreign pointer: another provider row value is never cleared', state.rowEntry.options.config.searchProvider === 'acme-search', state.rowEntry.options.config)
-check('hot switch: all additional web tools unmounted', !state.globalTools.has('zhipu_web_search') && !state.globalTools.has('zhipu_web_fetch'), [...state.globalTools.keys()])
+// Logout unregisters all MCP servers cleanly and clears guidance.
+await service.logout()
+await tick(60)
+check('logout: all registered MCP servers disposed', state.mcpRegistered.size === 0, [...state.mcpRegistered.keys()])
+check('logout: guidance section returns empty string when 0 servers registered',
+  guidanceSection?.text({ agent: normalAgent, scope: normalCtx }) === '')
 
-// Teardown: the disposer flags the restore and the init-time poller performs it
-// once the loader transaction settled, so wait for the async reconcile.
-state.rowEntry.options.config = { ...ZHIPU_ROW }
+// Missing mcpManager graceful single-warning degradation.
+const warns = []
+const headlessCtx = new Context()
+headlessCtx.baseUrl = 'file:///tmp/zhipu-headless/'
+const origHeadlessWarn = headlessCtx.logger.warn.bind(headlessCtx.logger)
+headlessCtx.logger.warn = (...args) => {
+  warns.push(args.map(String).join(' '))
+  return origHeadlessWarn(...args)
+}
+headlessCtx.provide('credentials', fakeCredentials)
+headlessCtx.provide('authorization', fakeAuthorization)
+headlessCtx.provide('settings', fakeSettings)
+const headlessFiber = await headlessCtx.plugin(ZhipuPlanService, {
+  ...config,
+  search: true,
+  reader: true,
+  zread: false,
+  zhPrompt: false,
+  mcpToolLoading: 'on-demand',
+})
+await tick(30)
+headlessCtx.emit('loader/volatile-update')
+await tick(30)
+state.activeAccount = accounts.bigmodel
+const st = await headlessCtx.zhipuPlan.status()
+const mcpMissingWarns = warns.filter(line => line.includes('mcpManager'))
+check('headless degradation: emits single mcpManager unavailable warning and keeps service functional',
+  mcpMissingWarns.length === 1 && st.state === 'signed-in', { mcpMissingWarns, st })
+await headlessFiber.dispose()
+
+// Teardown cleans legacy web residue without foreign disturbance.
+state.webRow = { searchProvider: 'acme-search', fetchProvider: 'zhipu-web-reader' }
 await fiber.dispose()
-for (let attempt = 0; attempt < 60 && !same(state.rowEntry.options.config, BASE_ROW); attempt += 1) await tick(50)
-check('teardown: residue web row restored to the inherited row', same(state.rowEntry.options.config, BASE_ROW), state.rowEntry.options.config)
-check('teardown: providers unregistered', state.providerRegistrations.size === 0, [...state.providerRegistrations.keys()])
-check('teardown: every additional tool unmounted', [...state.globalTools.keys()].filter(name => ALL_EXTRA_TOOLS.includes(name)).length === 0, [...state.globalTools.keys()])
-check('teardown: every additional prompt section unmounted', [...state.promptSections.keys()].filter(name => name.startsWith('tool:zhipu_') || name.startsWith('tool:github_')).length === 0, [...state.promptSections.keys()])
-check('teardown: no unhandled rejection', rejections.length === 0, rejections.map(error => String(error)))
+await tick(40)
+check('teardown: foreign searchProvider kept, zhipu fetchProvider unset',
+  state.webRow.searchProvider === 'acme-search' && state.webRow.fetchProvider === BASE_ROW.fetchProvider,
+  state.webRow)
+check('no-polling: zero setInterval timers across full run', intervalCalls === 0, intervalCalls)
+check('teardown: no unhandled rejections', rejections.length === 0, rejections.map(e => String(e)))
+
+globalThis.setInterval = realSetInterval
 
 if (failures > 0) {
   console.error(`\nINTEGRATION SMOKE FAILED: ${failures} check(s)`)
   process.exitCode = 1
 } else {
-  console.log('\nINTEGRATION SMOKE OK: additional tools, residue cleanup, agent scopes, and teardown all behave')
+  console.log('\nINTEGRATION SMOKE OK: mcpManager connector, minimal deny, bilingual guidance, and headless degradation all passed')
 }

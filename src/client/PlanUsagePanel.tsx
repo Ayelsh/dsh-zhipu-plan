@@ -23,7 +23,7 @@ import {
   useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode,
 } from 'react'
 import type { PlanLocaleKey } from './locales.ts'
-import type { PlanDecodeSpeed, PlanUsageRange, PlanUsageReport } from './plan-types.ts'
+import type { PlanDecodeSpeed, PlanMcpQuotaSnapshot, PlanUsageRange, PlanUsageReport } from './plan-types.ts'
 import { tokenText } from './token-text.ts'
 import { staggerAt, styles } from './styles.ts'
 
@@ -136,8 +136,9 @@ function SkeletonRows(props: { readonly columns: number }): ReactNode {
 export function PlanUsagePanel(props: {
   readonly t: Translate
   readonly loadUsage: (range: PlanUsageRange, signal?: AbortSignal) => Promise<PlanUsageReport | undefined>
+  readonly mcpQuota?: PlanMcpQuotaSnapshot | null
 }): ReactNode {
-  const { t, loadUsage } = props
+  const { t, loadUsage, mcpQuota } = props
   const [swap, setSwap] = useState<{ readonly range: PlanUsageRange; readonly direction: SwapDirection }>({
     range: '7d',
     direction: 'none',
@@ -213,6 +214,9 @@ export function PlanUsagePanel(props: {
     && report.models.models.length === 0
     && report.tools.tools.length === 0
     && activeDays === 0
+    && report.credits.offPeakRate === undefined
+    && report.credits.totalCredits === undefined
+    && mcpQuota == null
   const decode = report === undefined ? undefined : decodeText(t, report.decodeSpeed)
   // An all-time window reads the activity summary over the year (the lifetime
   // figures) and the breakdown families over their latest month, so the two
@@ -402,6 +406,35 @@ export function PlanUsagePanel(props: {
                           <Stat
                             label={monthScoped ? `${t('usageCacheHit')} (${t('range30d')})` : t('usageCacheHit')}
                             value={`${(report.credits.cacheHitRate * 100).toFixed(1)}%`}
+                          />
+                        )}
+                      {report.credits.offPeakRate === undefined
+                        ? null
+                        : (
+                          <Stat
+                            label={monthScoped ? `${t('usageOffPeakRate')} (${t('range30d')})` : t('usageOffPeakRate')}
+                            value={`${(report.credits.offPeakRate * 100).toFixed(1)}%`}
+                          />
+                        )}
+                      {report.credits.totalCredits === undefined
+                        ? null
+                        : (
+                          <Stat
+                            label={monthScoped ? `${t('usageTotalCredits')} (${t('range30d')})` : t('usageTotalCredits')}
+                            value={tokenText(report.credits.totalCredits)}
+                          />
+                        )}
+                      {mcpQuota == null
+                        ? null
+                        : (
+                          <Stat
+                            label={t('usageMcpQuota')}
+                            value={mcpQuota.remainingPercentage !== undefined
+                              ? `${mcpQuota.remainingPercentage.toFixed(mcpQuota.remainingPercentage >= 10 ? 0 : 1)}%`
+                              : String(mcpQuota.remaining ?? mcpQuota.total ?? '—')}
+                            meta={mcpQuota.total !== undefined && mcpQuota.remaining !== undefined
+                              ? t('usageMcpRemaining', { remaining: mcpQuota.remaining, total: mcpQuota.total })
+                              : undefined}
                           />
                         )}
                       {/* A per-tier sentence is not a figure: it takes the whole

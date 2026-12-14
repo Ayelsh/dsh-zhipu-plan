@@ -1,40 +1,36 @@
 /**
  * The plan page: the Zhipu coding-plan account.
  *
- * Sign-in runs on the host — the page only picks the deployment and plan kind,
- * relays the authorize address to the user, and polls the attempt's state until
- * it settles — so tokens never pass through the renderer. The signed-in view is
- * the deployment's own picture: remaining quota per bucket, the resets it has
- * granted, and the server-side usage behind them.
- *
- * The page also runs the same reset polls ZCode does. The status is re-read
- * periodically so a reset the deployment grants simply appears, and when none
- * is on hand the eligibility request is repeated on the deployment's terms —
- * never as a button the user is asked to press.
- *
- * Everything this file renders is a view of state it already holds: the markup
- * is grouped around the sheet's surfaces — the account's raised block, the
- * quota section, the usage tables — and no read, poll, or decision lives in it.
+ * State lives in the shared `PlanQuotaStore` (`./quota-store.ts`) so both
+ * Settings (`PlanPanel`) and any active Composer chips stay synchronized and
+ * share a single throttled poll loop. When mounted standalone (e.g. preview or
+ * render smoke without a shared store), a local `PlanQuotaStore` instance is
+ * created automatically from the injected callback props.
  *
  * @module dsh-zhipu-plan/client/PlanPanel
  */
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PlanLocaleKey } from './locales.ts'
 import type {
-  PlanAccount, PlanLoginState, PlanQuota, PlanResetKind, PlanResetStatus, PlanUsageRange, PlanUsageReport,
+  PlanAccount,
+  PlanBoosterPackSnapshot,
+  PlanLoginState,
+  PlanMcpQuotaSnapshot,
+  PlanQuota,
+  PlanResetKind,
+  PlanResetStatus,
+  PlanUsageRange,
+  PlanUsageReport,
+  ZhipuPlanStatus,
 } from './plan-types.ts'
-import { randomKey } from './keys.ts'
 import { QuotaSection } from './QuotaSection.tsx'
+import { PlanQuotaStore, useSharedQuotaStore } from './quota-store.ts'
 import { PlanUsagePanel } from './PlanUsagePanel.tsx'
 import { SignInCard } from './SignInCard.tsx'
-import {
-  EMPTY_RESET_STATE, RESET_OPPORTUNITY_DEFAULT_COOLDOWN_MS, RESET_OPPORTUNITY_MIN_RETRY_MS,
-  RESET_STATUS_POLL_MS, failManualReset, foldResetStatus, startManualReset, type ResetState,
-} from './reset.ts'
 import { resetTimeText } from './quota.ts'
-import { shareScale, staggerAt, styles } from './styles.ts'
+import { staggerAt, styles } from './styles.ts'
 
 /** This page's copy seat. */
 type Translate = (key: PlanLocaleKey, params?: Record<string, unknown>) => string
@@ -42,42 +38,28 @@ type Translate = (key: PlanLocaleKey, params?: Record<string, unknown>) => strin
 /** Host operations the panel needs, injected by the registration. */
 export interface PlanPanelProps {
   readonly t: Translate
-  /** The stored account, or undefined when signed out. */
+  readonly store?: PlanQuotaStore
   readonly loadAccount: () => Promise<PlanAccount | undefined>
-  /** Begin one sign-in attempt for the deployment and entitlement. */
+  readonly loadStatus?: () => Promise<ZhipuPlanStatus>
   readonly beginLogin: (deployment: PlanAccount['deployment'], planKind: PlanAccount['planKind']) => Promise<void>
-  /** Read the running attempt's state. */
   readonly loadLoginState: () => Promise<PlanLoginState>
-  /** Withdraw the running attempt. */
   readonly cancelLogin: () => Promise<void>
-  /** Delete the stored account. */
   readonly logout: () => Promise<void>
-  /** Read the plan quota snapshot. */
+  readonly refreshCredential?: () => Promise<void>
   readonly loadQuota: () => Promise<PlanQuota | undefined>
-  /** Read the window's server-side usage; the signal cancels it when the window changes. */
+  readonly loadBoosterPack?: () => Promise<PlanBoosterPackSnapshot | null>
+  readonly loadMcpQuota?: () => Promise<PlanMcpQuotaSnapshot | null>
   readonly loadUsage: (range: PlanUsageRange, signal?: AbortSignal) => Promise<PlanUsageReport | undefined>
-  /** Read the resets on hand. */
   readonly loadResetStatus: () => Promise<PlanResetStatus | undefined>
-  /** Spend one reset; the key makes a retried click idempotent. */
   readonly useReset: (kind: PlanResetKind, idempotencyKey: string) => Promise<void>
-  /** Ask the deployment for a reset opportunity; a refusal carries the earliest retry moment. */
   readonly requestResetOpportunity: (
     idempotencyKey: string,
   ) => Promise<{ readonly granted: true } | { readonly granted: false; readonly nextTryAt: number }>
-  /** Mark the reset history as read once the page has shown it. */
   readonly markResetHistoryRead: () => Promise<void>
-  /** The language the shell is showing, so numbers and dates follow it. */
   readonly currentLocale: () => string
-
 }
 
-/** Milliseconds between polls of a running sign-in attempt. */
-const POLL_INTERVAL_MS = 1_000
-
-/** How long the completion notice stays after the deployment confirms a reset. */
 const COMPLETION_NOTICE_MS = 8_000
-
-/** How many skeleton rows a surface that has not answered yet stands in with. */
 const SKELETON_ROWS = 3
 
 /** One labelled account fact, as the sheet's `heroRow` lays it out. */
@@ -92,115 +74,49 @@ function FactRow(props: { readonly label: string; readonly value: ReactNode; rea
 }
 
 /**
- * Render the plan page.
- * @param props - copy seat and the host operations the registration injects.
- * @returns the sign-in flow, or the signed-in account with its quota and usage.
+ * Render the plan page backed by the shared (or standalone local) quota store.
  */
 export function PlanPanel(props: PlanPanelProps): ReactNode {
-  const {
-    t, loadAccount, beginLogin, loadLoginState, cancelLogin, logout, loadQuota, loadUsage,
-    loadResetStatus, useReset, requestResetOpportunity, markResetHistoryRead, currentLocale,
-  } = props
-  const [account, setAccount] = useState<PlanAccount | undefined>()
-  const [loaded, setLoaded] = useState(false)
-  const [loginState, setLoginState] = useState<PlanLoginState>({ state: 'idle' })
+  const { t, loadUsage, currentLocale } = props
+
+  const latestProps = useRef(props)
+  latestProps.current = props
+  const fallbackStore = useMemo(() => new PlanQuotaStore({
+    loadAccount: () => latestProps.current.loadAccount(),
+    loadStatus: latestProps.current.loadStatus === undefined ? undefined : () => latestProps.current.loadStatus!(),
+    beginLogin: (d, k) => latestProps.current.beginLogin(d, k),
+    loadLoginState: () => latestProps.current.loadLoginState(),
+    cancelLogin: () => latestProps.current.cancelLogin(),
+    logout: () => latestProps.current.logout(),
+    refreshCredential: latestProps.current.refreshCredential === undefined ? undefined : () => latestProps.current.refreshCredential!(),
+    loadQuota: () => latestProps.current.loadQuota(),
+    loadBoosterPack: latestProps.current.loadBoosterPack === undefined ? undefined : () => latestProps.current.loadBoosterPack!(),
+    loadMcpQuota: latestProps.current.loadMcpQuota === undefined ? undefined : () => latestProps.current.loadMcpQuota!(),
+    loadResetStatus: () => latestProps.current.loadResetStatus(),
+    useReset: (kind, key) => latestProps.current.useReset(kind, key),
+    requestResetOpportunity: key => latestProps.current.requestResetOpportunity(key),
+    markResetHistoryRead: () => latestProps.current.markResetHistoryRead(),
+  }), [])
+
+  useEffect(() => {
+    return () => {
+      if (props.store === undefined) fallbackStore.dispose()
+    }
+  }, [props.store, fallbackStore])
+
+  const activeStore = props.store ?? fallbackStore
+  const state = useSharedQuotaStore(activeStore, true)
+
   const [deployment, setDeployment] = useState<'bigmodel' | 'zai'>('zai')
   const [planKind, setPlanKind] = useState<PlanAccount['planKind']>('individual-coding-plan')
-  const [quota, setQuota] = useState<PlanQuota | undefined>()
-  const [resets, setResets] = useState<ResetState>(EMPTY_RESET_STATE)
-  const [resetting, setResetting] = useState(false)
-  const [notice, setNotice] = useState<{ readonly kind: PlanResetKind; readonly at: number } | undefined>()
+  const [refreshingCred, setRefreshingCred] = useState(false)
+  const [credFeedback, setCredFeedback] = useState<{ readonly ok: boolean; readonly text: string } | undefined>()
   const [now, setNow] = useState(() => Date.now())
-  const opportunityDueAt = useRef(0)
-  const opportunityKey = useRef<string | undefined>(undefined)
-  const opportunityRunning = useRef(false)
 
-  /** Re-read everything the signed-in view shows. */
-  const refresh = useCallback(async (): Promise<void> => {
-    const [snapshot, status] = await Promise.all([loadQuota(), loadResetStatus()])
-    const at = Date.now()
-    if (snapshot !== undefined) setQuota(snapshot)
-    setResets((previous) => {
-      const fiveHour = foldResetStatus(previous.fiveHour, status, 'five_hour', at)
-      const week = foldResetStatus(previous.week, status, 'week', at)
-      if (previous.fiveHour.status !== 'completed' && fiveHour.status === 'completed') {
-        setNotice({ kind: 'five_hour', at })
-      }
-      if (previous.week.status !== 'completed' && week.status === 'completed') {
-        setNotice({ kind: 'week', at })
-      }
-      return { fiveHour, week }
-    })
-    if (status?.hasUnreadHistory === true) await markResetHistoryRead().catch(() => {})
-  }, [loadQuota, loadResetStatus, markResetHistoryRead])
+  const { loaded, status, loginState, quota, boosterPack, mcpQuota, resets, resetting, notice } = state
+  const account = status.state === 'signed-out' ? undefined : status.account
+  const expired = status.state === 'expired'
 
-  useEffect(() => {
-    loadAccount().then(
-      (stored) => {
-        setAccount(stored)
-        setLoaded(true)
-      },
-      () => { setLoaded(true) },
-    )
-    // The attempt state is the host's, not this page's: a reload in the middle
-    // of a sign-in reattaches to the running attempt instead of showing idle.
-    void loadLoginState().then(setLoginState)
-  }, [loadAccount, loadLoginState])
-
-  useEffect(() => {
-    if (loginState.state !== 'waiting') return
-    const poll = (): void => {
-      void loadLoginState().then((state) => {
-        setLoginState(state)
-        if (state.state === 'signed-in') void loadAccount().then((stored) => { setAccount(stored) })
-      })
-    }
-    const timer = setInterval(poll, POLL_INTERVAL_MS)
-    return () => { clearInterval(timer) }
-  }, [loginState.state, loadLoginState, loadAccount])
-
-  useEffect(() => {
-    if (account === undefined) return
-    void refresh()
-    const timer = setInterval(() => { void refresh() }, RESET_STATUS_POLL_MS)
-    return () => { clearInterval(timer) }
-  }, [account, refresh])
-
-  // The eligibility poll: the deployment hands out a reset when it is asked at
-  // a moment it allows, and it answers with the earliest moment worth asking
-  // again. Nothing here is a user action.
-  useEffect(() => {
-    if (account === undefined) return
-    const timer = setInterval(() => {
-      if (opportunityRunning.current || Date.now() < opportunityDueAt.current) return
-      opportunityRunning.current = true
-      const key = opportunityKey.current ?? randomKey()
-      opportunityKey.current = key
-      void requestResetOpportunity(key).then(
-        (result) => {
-          const nowMs = Date.now()
-          if (result.granted) {
-            opportunityKey.current = undefined
-            opportunityDueAt.current = nowMs + RESET_OPPORTUNITY_MIN_RETRY_MS
-            void refresh()
-            return
-          }
-          // A refusal is not a failure: it carries the moment the deployment
-          // will consider the account again.
-          opportunityKey.current = undefined
-          opportunityDueAt.current = Math.max(result.nextTryAt, nowMs + RESET_OPPORTUNITY_MIN_RETRY_MS)
-        },
-        () => {
-          // A transport failure is worth retrying with the same key, so a
-          // second grant cannot become a second reset.
-          opportunityDueAt.current = Date.now() + RESET_OPPORTUNITY_DEFAULT_COOLDOWN_MS
-        },
-      ).finally(() => { opportunityRunning.current = false })
-    }, 30_000)
-    return () => { clearInterval(timer) }
-  }, [account, requestResetOpportunity, refresh])
-
-  // Countdowns tick only while something shows one.
   const countingDown = resets.fiveHour.expiresAt !== undefined || resets.week.expiresAt !== undefined
   useEffect(() => {
     if (!countingDown) return
@@ -209,35 +125,32 @@ export function PlanPanel(props: PlanPanelProps): ReactNode {
   }, [countingDown])
 
   const signIn = (): void => {
-    setLoginState({ state: 'waiting' })
-    beginLogin(deployment, planKind).catch((error: unknown) => {
+    void activeStore.beginLogin(deployment, planKind).catch((error: unknown) => {
       console.warn('zhipu-plan: sign-in rejected:', error)
-      void loadLoginState().then(setLoginState)
     })
   }
 
-  const spendReset = (kind: PlanResetKind): void => {
-    const key = randomKey()
-    setResets(previous => ({ ...previous, [kind === 'five_hour' ? 'fiveHour' : 'week']: startManualReset(previous[kind === 'five_hour' ? 'fiveHour' : 'week'], key) }))
-    setResetting(true)
-    const slot = kind === 'five_hour' ? 'fiveHour' : 'week'
-    useReset(kind, key).then(
-      // The deployment confirms the reset, not this call: the status poll
-      // reports the new `usedAt`, and only that moves the window to done.
-      () => { void refresh() },
-      (error: unknown) => {
-        // The host's line names what the service refused; the generic copy
-        // alone would leave the user with nothing to act on.
-        const detail = error instanceof Error && error.message.trim() !== '' ? error.message.trim() : ''
-        const message = detail === '' ? t('resetFailed') : `${t('resetFailed')} ${detail}`
-        setResets(previous => ({ ...previous, [slot]: failManualReset(previous[slot], message) }))
-      },
-    ).finally(() => { setResetting(false) })
+  const reSignIn = (targetDeployment: PlanAccount['deployment'], targetPlanKind: PlanAccount['planKind']): void => {
+    setDeployment(targetDeployment)
+    setPlanKind(targetPlanKind)
+    void activeStore.beginLogin(targetDeployment, targetPlanKind).catch((error: unknown) => {
+      console.warn('zhipu-plan: re-sign-in rejected:', error)
+    })
   }
 
-  // The account is not known yet: stand in the surfaces that are about to
-  // arrive, at their real shape, rather than showing a line of text where a
-  // card will be — the wait reads as the page assembling, not as an empty page.
+  const onRefreshCredential = (): void => {
+    if (props.refreshCredential === undefined || refreshingCred) return
+    setRefreshingCred(true)
+    setCredFeedback(undefined)
+    activeStore.refreshCredential().then(
+      () => { setCredFeedback({ ok: true, text: t('planRefreshDone') }) },
+      (error: unknown) => {
+        const reason = error instanceof Error && error.message.trim() !== '' ? error.message.trim() : 'unknown'
+        setCredFeedback({ ok: false, text: t('planRefreshFailed', { reason }) })
+      },
+    ).finally(() => { setRefreshingCred(false) })
+  }
+
   if (!loaded) {
     return (
       <div className={styles.page}>
@@ -270,8 +183,6 @@ export function PlanPanel(props: PlanPanelProps): ReactNode {
     return (
       <div className={styles.page}>
         {loginState.state === 'failed' ? <p className={styles.error} role="status">{loginState.message}</p> : null}
-        {/* A failed attempt leaves the choices on screen, so signing in again is
-            one press rather than a reload. */}
         <SignInCard
           t={t}
           loginState={loginState.state === 'failed' ? { state: 'idle' } : loginState}
@@ -280,7 +191,7 @@ export function PlanPanel(props: PlanPanelProps): ReactNode {
           onDeployment={setDeployment}
           onPlanKind={setPlanKind}
           onSignIn={signIn}
-          onCancel={() => { void cancelLogin() }}
+          onCancel={() => { void activeStore.cancelLogin() }}
         />
       </div>
     )
@@ -290,8 +201,24 @@ export function PlanPanel(props: PlanPanelProps): ReactNode {
     ? undefined
     : notice.kind
 
+  const teamScope = account.organizationName !== undefined || account.organizationId !== undefined
+    ? `${account.organizationName ?? account.organizationId}${account.projectName ?? account.projectId ? ` / ${account.projectName ?? account.projectId}` : ''}`
+    : undefined
+
   return (
     <div className={styles.page}>
+      {!expired ? null : (
+        <div className={styles.error} role="alert">
+          <span>{t('planExpiredAlert')}</span>
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => { reSignIn(account.deployment, account.planKind) }}
+          >
+            {t('planReSignIn')}
+          </Button>
+        </div>
+      )}
       <section className={styles.hero}>
         <dl className={styles.heroFacts}>
           <FactRow label={t('planAccount')} value={account.accountLabel} />
@@ -300,34 +227,36 @@ export function PlanPanel(props: PlanPanelProps): ReactNode {
             value={t(account.deployment === 'zai' ? 'planDeploymentZai' : 'planDeploymentBigmodel')}
           />
           <FactRow label={t('planKind')} value={t(planKindKey(account.planKind))} />
+          {teamScope === undefined ? null : <FactRow label={t('planTeamScope')} value={teamScope} />}
           {account.jwtExpiresAt === undefined ? null : (
             <FactRow
               label={t('planTokenExpiry')}
-              stale={account.jwtExpired}
-              value={account.jwtExpired
+              stale={expired || account.jwtExpired}
+              value={expired || account.jwtExpired
                 ? t('planTokenExpired')
                 : resetTimeText(locale, account.jwtExpiresAt, 'dateTime')}
             />
           )}
         </dl>
-        {/* The stamp and the one account action share a row, so the foot of the
-            card reads as one line rather than as two stacked blocks. */}
         <div className={styles.heroFooter}>
           <div className={styles.heroMeta}>
             <span className={styles.heroMetaItem}>{t('localNote')}</span>
           </div>
           <div className={styles.heroActions}>
+            {account.planKind !== 'team-coding-plan' || props.refreshCredential === undefined ? null : (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={refreshingCred}
+                onClick={onRefreshCredential}
+              >
+                {refreshingCred ? t('planRefreshingCredential') : t('planRefreshCredential')}
+              </Button>
+            )}
             <Button
               variant="outline"
               size="sm"
-              onClick={() => {
-                void logout().then(() => {
-                  setAccount(undefined)
-                  setLoginState({ state: 'idle' })
-                  setQuota(undefined)
-                  setResets(EMPTY_RESET_STATE)
-                })
-              }}
+              onClick={() => { void activeStore.logout() }}
             >
               {t('planSignOut')}
             </Button>
@@ -335,25 +264,36 @@ export function PlanPanel(props: PlanPanelProps): ReactNode {
         </div>
       </section>
 
-      <QuotaSection
-        t={t}
-        locale={locale}
-        quota={quota}
-        resets={resets}
-        resetting={resetting}
-        onReset={spendReset}
-        onRefresh={() => { void refresh() }}
-        now={now}
-      />
-
-      {completedNotice === undefined ? null : (
-        <p className={styles.notice} role="status">
-          {t(completedNotice === 'five_hour' ? 'resetDoneFiveHour' : 'resetDoneWeek')}
-        </p>
+      {credFeedback === undefined ? null : (
+        <p className={credFeedback.ok ? styles.notice : styles.error} role="status">{credFeedback.text}</p>
       )}
-      {errorText === undefined ? null : <p className={styles.error} role="status">{errorText}</p>}
 
-      <PlanUsagePanel t={t} loadUsage={loadUsage} />
+      {expired ? null : (
+        <>
+          <QuotaSection
+            t={t}
+            locale={locale}
+            quota={quota}
+            boosterPack={boosterPack}
+            resets={resets}
+            resetting={resetting}
+            onReset={(kind) => {
+              void activeStore.spendReset(kind, detail => detail === '' ? t('resetFailed') : `${t('resetFailed')} ${detail}`)
+            }}
+            onRefresh={() => { void activeStore.refresh() }}
+            now={now}
+          />
+
+          {completedNotice === undefined ? null : (
+            <p className={styles.notice} role="status">
+              {t(completedNotice === 'five_hour' ? 'resetDoneFiveHour' : 'resetDoneWeek')}
+            </p>
+          )}
+          {errorText === undefined ? null : <p className={styles.error} role="status">{errorText}</p>}
+
+          <PlanUsagePanel t={t} loadUsage={loadUsage} mcpQuota={mcpQuota} />
+        </>
+      )}
     </div>
   )
 }

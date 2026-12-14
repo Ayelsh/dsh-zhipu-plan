@@ -12,6 +12,7 @@
  * @module dsh-zhipu-plan/host/reset
  */
 
+import { UpstreamResponseError } from './token-health.ts'
 import type { PlanResetKind, PlanResetOpportunity, PlanResetStatus } from './types.ts'
 
 /**
@@ -106,16 +107,26 @@ async function callReset(
     signal: composed,
   })
   const text = await response.text()
-  // A refusal is not always the envelope: a gateway answers plain text, so the
-  // status is graded before anything is parsed.
   if (!response.ok) {
     const detail = refusalMessage(text)
-    throw new Error(`the reset service refused the request (HTTP ${String(response.status)}${detail === undefined ? '' : `: ${detail}`})`)
+    throw new UpstreamResponseError(
+      `the reset service refused the request (HTTP ${String(response.status)}${detail === undefined ? '' : `: ${detail}`})`,
+      response.status,
+      text,
+    )
+  }
+  if (text.trim() === '') {
+    throw new UpstreamResponseError('the reset service returned an empty response', response.status, text)
   }
   const envelope = JSON.parse(text) as ResetEnvelope
   if (typeof envelope.code === 'number' && envelope.code !== 0) {
     const detail = refusalMessage(text)
-    throw new Error(`the reset service refused the request (${detail ?? `code ${String(envelope.code)}`})`)
+    throw new UpstreamResponseError(
+      `the reset service refused the request (${detail ?? `code ${String(envelope.code)}`})`,
+      response.status,
+      text,
+      envelope.code,
+    )
   }
   return isRecord(envelope.data) ? envelope.data : {}
 }

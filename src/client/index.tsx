@@ -19,13 +19,15 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import contribution from '../wire/typert-remote-client.js'
 import { BackendSettings, type BackendSettingsProps } from './BackendSettings.tsx'
+import { ComposerQuotaChip, type DirectoryStoreShape } from './ComposerQuotaChip.tsx'
 import { PlanPanel } from './PlanPanel.tsx'
+import { PlanQuotaStore } from './quota-store.ts'
 import { SettingsTabs, type SettingsTabSpec, type SettingsTabsProps } from './SettingsTabs.tsx'
 import type {
-  PlanAccount, PlanBackendSettingKey, PlanBackendSettingsSnapshot, PlanLoginState, PlanQuota, PlanResetKind,
-  PlanResetStatus, PlanUsageRange, PlanUsageReport,
+  McpToolLoadingMode, PlanAccount, PlanBackendSettingKey, PlanBackendSettingsSnapshot,
+  PlanBoosterPackSnapshot, PlanLoginState, PlanMcpQuotaSnapshot, PlanQuota, PlanResetKind,
+  PlanResetStatus, PlanUsageRange, PlanUsageReport, ZhipuConnectorStatus, ZhipuPlanStatus,
 } from './plan-types.ts'
-import { ensureStyles, styles } from './styles.ts'
 import { en, zh, type PlanLocaleKey } from './locales.ts'
 
 /** Dictionary namespace this page's copy lives in. */
@@ -41,12 +43,16 @@ type RemoteResult<Value> =
 
 /** The mounted `zhipuPlan` namespace, method for method. */
 interface PlanNamespace {
-  status: () => Promise<RemoteResult<{ readonly state: 'signed-out' } | { readonly state: 'signed-in'; readonly account: PlanAccount }>>
+  status: () => Promise<RemoteResult<ZhipuPlanStatus>>
+  connectorStatus: () => Promise<RemoteResult<ZhipuConnectorStatus>>
   beginLogin: (deployment: PlanAccount['deployment'], planKind: PlanAccount['planKind']) => Promise<RemoteResult<{ accepted: true }>>
   loginState: () => Promise<RemoteResult<PlanLoginState>>
   cancelLogin: () => Promise<RemoteResult<void>>
   logout: () => Promise<RemoteResult<void>>
+  refreshCredential: () => Promise<RemoteResult<{ accepted: true }>>
   quota: () => Promise<RemoteResult<PlanQuota>>
+  boosterPack: () => Promise<RemoteResult<PlanBoosterPackSnapshot | null>>
+  mcpQuota: () => Promise<RemoteResult<PlanMcpQuotaSnapshot | null>>
   usage: (range: PlanUsageRange, timeZone: string, signal?: AbortSignal) => Promise<RemoteResult<PlanUsageReport>>
   resetStatus: () => Promise<RemoteResult<PlanResetStatus>>
   useReset: (kind: PlanResetKind, idempotencyKey: string) => Promise<RemoteResult<void>>
@@ -59,13 +65,25 @@ interface PlanNamespace {
 /** What the section registration hands its component. */
 interface PlanSectionInjected {
   readonly plan: PlanPanelHostOperations
+  readonly store: PlanQuotaStore
   readonly backend: BackendSectionOperations
+}
+
+interface ModelDirectoriesService {
+  directoryFor(sessionId: string): { readonly store: DirectoryStoreShape }
+}
+
+interface SettingsShellEntry {
+  readonly store?: {
+    readonly create?: () => { readonly actions?: { readonly openSection?: (id: string) => void } }
+  }
 }
 
 /** The capability switches' host operations, resolved from the settings namespace. */
 interface BackendSectionOperations {
   readonly load: () => Promise<PlanBackendSettingsSnapshot | undefined>
-  readonly save: (key: PlanBackendSettingKey, value: boolean) => Promise<PlanBackendSettingsSnapshot>
+  readonly save: (key: PlanBackendSettingKey, value: boolean | McpToolLoadingMode) => Promise<PlanBackendSettingsSnapshot>
+  readonly loadConnectorStatus: () => Promise<ZhipuConnectorStatus | undefined>
 }
 
 /**
@@ -93,7 +111,7 @@ interface SettingsNamespaceView {
 
 /** One path-addressed edit carried by a settings write. */
 type SettingsPathOp =
-  | { readonly op: 'set'; readonly path: readonly string[]; readonly value: boolean }
+  | { readonly op: 'set'; readonly path: readonly string[]; readonly value: boolean | McpToolLoadingMode }
   | { readonly op: 'unset'; readonly path: readonly string[] }
 
 interface SettingsRemote {
@@ -139,6 +157,7 @@ function backendSnapshot(namespace: SettingsNamespaceView, writable: boolean): P
       reader: value.reader !== false,
       zread: value.zread === true,
       zhPrompt: value.zhPrompt === true,
+      mcpToolLoading: value.mcpToolLoading === 'eager' ? 'eager' : 'on-demand',
     },
   }
 }
@@ -154,7 +173,7 @@ async function loadBackendSettings(ctx: ClientContext): Promise<PlanBackendSetti
 async function saveBackendSetting(
   ctx: ClientContext,
   key: PlanBackendSettingKey,
-  value: boolean,
+  value: boolean | McpToolLoadingMode,
 ): Promise<PlanBackendSettingsSnapshot> {
   const remote = settingsNamespace(ctx)
   const view = unwrap('settings/describe', await remote.describe())
@@ -169,7 +188,8 @@ async function saveBackendSetting(
 /** The host operations the panel calls, resolved from the mounted namespace. */
 type PlanPanelHostOperations = Pick<
   Parameters<typeof PlanPanel>[0],
-  'loadAccount' | 'beginLogin' | 'loadLoginState' | 'cancelLogin' | 'logout' | 'loadQuota'
+  'loadAccount' | 'loadStatus' | 'beginLogin' | 'loadLoginState' | 'cancelLogin' | 'logout'
+  | 'refreshCredential' | 'loadQuota' | 'loadBoosterPack' | 'loadMcpQuota'
   | 'loadUsage' | 'loadResetStatus' | 'useReset' | 'requestResetOpportunity' | 'markResetHistoryRead'
   | 'currentLocale'
 >
@@ -197,12 +217,21 @@ function unwrap<Value>(endpoint: string, result: RemoteResult<Value>): Value {
   return result.value
 }
 
+/** Ask the Settings shell to open straight to this plugin's section. */
+function openZhipuPlanSettings(ctx: ClientContext): void {
+  const registry = ctx.slots as unknown as {
+    entries?: (key: string) => readonly SettingsShellEntry[]
+  }
+  const store = registry.entries?.('sidebar.settings')?.[0]?.store
+  if (typeof store !== 'object' || store === null) return
+  store.create?.()?.actions?.openSection?.('zhipu-plan')
+}
+
 /**
- * Mount the Remote namespace and contribute the plan page to Settings.
+ * Mount the Remote namespace and contribute the plan page to Settings and Composer.
  * @param ctx - client context carrying the slot registry, locale runtime, and Remote carrier.
  */
 export function apply(ctx: ClientContext): void {
-  ensureStyles()
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-zhipu-plan: copy dictionaries')
 
   // Mounting is the plugin's own responsibility: the shell's Remote assembly
@@ -215,58 +244,82 @@ export function apply(ctx: ClientContext): void {
 
   // The nav label is read on every projection, so it follows a locale switch
   // without re-registering the entry.
-  const t = ctx.locale.bind(NS) as (key: PlanLocaleKey) => string
+  const t = ctx.locale.bind(NS) as (key: PlanLocaleKey, params?: Record<string, unknown>) => string
   // Stable identities: the card's read/write effects must not restart on every projection.
   const backendOperations: BackendSectionOperations = {
     load: () => loadBackendSettings(ctx),
     save: (key, value) => saveBackendSetting(ctx, key, value),
-  }
-  const injected = (): PlanSectionInjected => ({
-    plan: {
-      loadAccount: async () => {
-        const status = unwrap('zhipuPlan/status', await planNamespace(ctx).status())
-        return status.state === 'signed-in' ? status.account : undefined
-      },
-      beginLogin: async (deployment, planKind) => {
-        unwrap('zhipuPlan/beginLogin', await planNamespace(ctx).beginLogin(deployment, planKind))
-      },
-      loadLoginState: async () => unwrap('zhipuPlan/loginState', await planNamespace(ctx).loginState()),
-      cancelLogin: async () => { unwrap('zhipuPlan/cancelLogin', await planNamespace(ctx).cancelLogin()) },
-      logout: async () => { unwrap('zhipuPlan/logout', await planNamespace(ctx).logout()) },
-      loadQuota: async () => {
-        const result = await planNamespace(ctx).quota()
-        return result.ok ? result.value : undefined
-      },
-      loadUsage: async (range, signal) => {
-        // The zone travels with the request because the host buckets days by
-        // the calendar the user reads dates in, not by its own. The caller's
-        // signal rides the Remote carrier's optional cancellation argument, so
-        // switching windows withdraws the read the previous window started.
-        const result = await planNamespace(ctx).usage(
-          range,
-          Intl.DateTimeFormat().resolvedOptions().timeZone,
-          signal,
-        )
-        return result.ok ? result.value : undefined
-      },
-      loadResetStatus: async () => {
-        const result = await planNamespace(ctx).resetStatus()
-        return result.ok ? result.value : undefined
-      },
-      useReset: async (kind, idempotencyKey) => {
-        unwrap('zhipuPlan/useReset', await planNamespace(ctx).useReset(kind, idempotencyKey))
-      },
-      requestResetOpportunity: async (idempotencyKey) => {
-        return unwrap('zhipuPlan/requestResetOpportunity', await planNamespace(ctx).requestResetOpportunity(idempotencyKey))
-      },
-      markResetHistoryRead: async () => {
-        unwrap('zhipuPlan/markResetHistoryRead', await planNamespace(ctx).markResetHistoryRead())
-      },
-      // Dates and numbers follow the language the shell is showing, which is the
-      // same one the dictionaries were picked for. The locale service publishes
-      // an immutable snapshot whose `active` member is the current locale id.
-      currentLocale: () => ctx.locale.getLocale().active,
+    loadConnectorStatus: async () => {
+      const result = await planNamespace(ctx).connectorStatus()
+      return result.ok ? result.value : undefined
     },
+  }
+  const planOperations: PlanPanelHostOperations = {
+    loadAccount: async () => {
+      const status = unwrap('zhipuPlan/status', await planNamespace(ctx).status())
+      return status.state === 'signed-in' ? status.account : undefined
+    },
+    loadStatus: async () => unwrap('zhipuPlan/status', await planNamespace(ctx).status()),
+    beginLogin: async (deployment, planKind) => {
+      unwrap('zhipuPlan/beginLogin', await planNamespace(ctx).beginLogin(deployment, planKind))
+    },
+    loadLoginState: async () => unwrap('zhipuPlan/loginState', await planNamespace(ctx).loginState()),
+    cancelLogin: async () => { unwrap('zhipuPlan/cancelLogin', await planNamespace(ctx).cancelLogin()) },
+    logout: async () => { unwrap('zhipuPlan/logout', await planNamespace(ctx).logout()) },
+    refreshCredential: async () => {
+      unwrap('zhipuPlan/refreshCredential', await planNamespace(ctx).refreshCredential())
+    },
+    loadQuota: async () => {
+      const result = await planNamespace(ctx).quota()
+      return result.ok ? result.value : undefined
+    },
+    loadBoosterPack: async () => {
+      const result = await planNamespace(ctx).boosterPack()
+      return result.ok ? result.value : null
+    },
+    loadMcpQuota: async () => {
+      const result = await planNamespace(ctx).mcpQuota()
+      return result.ok ? result.value : null
+    },
+    loadUsage: async (range, signal) => {
+      // The zone travels with the request because the host buckets days by
+      // the calendar the user reads dates in, not by its own. The caller's
+      // signal rides the Remote carrier's optional cancellation argument, so
+      // switching windows withdraws the read the previous window started.
+      const result = await planNamespace(ctx).usage(
+        range,
+        Intl.DateTimeFormat().resolvedOptions().timeZone,
+        signal,
+      )
+      return result.ok ? result.value : undefined
+    },
+    loadResetStatus: async () => {
+      const result = await planNamespace(ctx).resetStatus()
+      return result.ok ? result.value : undefined
+    },
+    useReset: async (kind, idempotencyKey) => {
+      unwrap('zhipuPlan/useReset', await planNamespace(ctx).useReset(kind, idempotencyKey))
+    },
+    requestResetOpportunity: async (idempotencyKey) => {
+      return unwrap('zhipuPlan/requestResetOpportunity', await planNamespace(ctx).requestResetOpportunity(idempotencyKey))
+    },
+    markResetHistoryRead: async () => {
+      unwrap('zhipuPlan/markResetHistoryRead', await planNamespace(ctx).markResetHistoryRead())
+    },
+    // Dates and numbers follow the language the shell is showing, which is the
+    // same one the dictionaries were picked for. The locale service publishes
+    // an immutable snapshot whose `active` member is the current locale id.
+    currentLocale: () => ctx.locale.getLocale().active,
+  }
+  const sharedStore = new PlanQuotaStore({
+    ...planOperations,
+    onResetFailed: detail => t('resetFailed', { detail }),
+  })
+  ctx.effect(() => () => sharedStore.dispose(), 'dsh-zhipu-plan: shared quota store')
+
+  const injected = (): PlanSectionInjected => ({
+    plan: planOperations,
+    store: sharedStore,
     backend: backendOperations,
   })
 
@@ -283,10 +336,46 @@ export function apply(ctx: ClientContext): void {
       <SettingsTabs
         t={t}
         tabs={TABS}
-        render={(id) => (id === 'web'
-          ? <BackendSettings {...props.backend} t={props.t as BackendSettingsProps['t']} />
-          : <PlanPanel {...props.plan} t={props.t as Parameters<typeof PlanPanel>[0]['t']} />)}
+        render={(id, selectTab) => (id === 'web'
+          ? (
+            <BackendSettings
+              {...props.backend}
+              store={props.store}
+              onOpenAccount={() => { selectTab('account') }}
+              t={props.t as BackendSettingsProps['t']}
+            />
+          )
+          : <PlanPanel {...props.plan} store={props.store} t={props.t as Parameters<typeof PlanPanel>[0]['t']} />)}
       />
     )
   }))
+
+  // Soft-bind `modelDirectories` so Settings still loads even if composer slots are absent in minimal harnesses.
+  ;(ctx as unknown as {
+    inject(deps: readonly string[], callback: (scope: ClientContext) => void): void
+  }).inject(['slots', 'modelDirectories'], (scope) => {
+    const models = (scope as unknown as { readonly modelDirectories?: ModelDirectoriesService }).modelDirectories
+    scope.slots.inject('conversation.input.right', () => scope.slots.register({
+      name: 'conversation.input.right',
+      id: 'zhipu-plan-quota',
+      order: 95,
+      locale: NS,
+      inject: (sessionId?: string) => {
+        let directory: DirectoryStoreShape | undefined
+        try {
+          directory = typeof sessionId === 'string' && sessionId.length > 0
+            ? models?.directoryFor(sessionId)?.store
+            : undefined
+        } catch {
+          directory = undefined
+        }
+        return {
+          store: sharedStore,
+          directory,
+          currentLocale: planOperations.currentLocale,
+          onOpenSettings: () => openZhipuPlanSettings(scope),
+        }
+      },
+    }, ComposerQuotaChip))
+  })
 }

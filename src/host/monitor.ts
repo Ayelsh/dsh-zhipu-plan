@@ -13,6 +13,7 @@
  */
 
 import { scopeHeaders } from './quota.ts'
+import { UpstreamResponseError } from './token-health.ts'
 import type {
   PlanActivityDay,
   PlanActivitySummary,
@@ -80,18 +81,20 @@ async function callMonitor(input: MonitorReadInput, path: string): Promise<Recor
   const timeout = AbortSignal.timeout(input.requestTimeoutMs)
   const composed = input.signal === undefined ? timeout : AbortSignal.any([input.signal, timeout])
   const response = await fetch(`${input.monitorOrigin}${path}`, {
-    headers: { Authorization: `Bearer ${input.planKey}`, ...scopeHeaders(input.scope) },
+    headers: { authorization: input.planKey, ...scopeHeaders(input.scope) },
     signal: composed,
   })
   const text = await response.text()
-  // The refusal body is not always the envelope: a gateway answers HTML or
-  // plain text, so the status is graded before anything is parsed.
   if (!response.ok) {
-    throw new Error(`the plan monitor refused the request (HTTP ${String(response.status)})`)
+    throw new UpstreamResponseError(`the plan monitor refused the request (HTTP ${String(response.status)})`, response.status, text)
+  }
+  if (text.trim() === '') {
+    throw new UpstreamResponseError('the plan monitor returned an empty response', response.status, text)
   }
   const envelope = JSON.parse(text) as MonitorEnvelope
+  const code = typeof envelope['code'] === 'number' ? envelope['code'] : undefined
   if (envelope['success'] === false) {
-    throw new Error(`the plan monitor refused the request (HTTP ${String(response.status)})`)
+    throw new UpstreamResponseError(`the plan monitor refused the request (HTTP ${String(response.status)})`, response.status, text, code)
   }
   return isRecord(envelope.data) ? envelope.data : {}
 }
@@ -434,11 +437,15 @@ export async function fetchSubscriptionList(
   })
   const text = await response.text()
   if (!response.ok) {
-    throw new Error(`the plan service refused the subscription list (HTTP ${String(response.status)})`)
+    throw new UpstreamResponseError(`the plan service refused the subscription list (HTTP ${String(response.status)})`, response.status, text)
+  }
+  if (text.trim() === '') {
+    throw new UpstreamResponseError('the plan service returned an empty subscription response', response.status, text)
   }
   const envelope = JSON.parse(text) as MonitorEnvelope
+  const code = typeof envelope['code'] === 'number' ? envelope['code'] : undefined
   if (envelope['success'] === false) {
-    throw new Error(`the plan service refused the subscription list (HTTP ${String(response.status)})`)
+    throw new UpstreamResponseError(`the plan service refused the subscription list (HTTP ${String(response.status)})`, response.status, text, code)
   }
   const entries = Array.isArray(envelope.data) ? envelope.data : []
   return entries.flatMap((entry): PlanSubscription[] => {
@@ -472,11 +479,15 @@ export async function fetchSubscriptionList(
 async function readTeamSubscription(response: Response): Promise<readonly PlanSubscription[]> {
   const text = await response.text()
   if (!response.ok) {
-    throw new Error(`the plan service refused the subscription list (HTTP ${String(response.status)})`)
+    throw new UpstreamResponseError(`the plan service refused the subscription list (HTTP ${String(response.status)})`, response.status, text)
+  }
+  if (text.trim() === '') {
+    throw new UpstreamResponseError('the plan service returned an empty subscription response', response.status, text)
   }
   const envelope = JSON.parse(text) as MonitorEnvelope
+  const code = typeof envelope['code'] === 'number' ? envelope['code'] : undefined
   if (envelope['success'] === false) {
-    throw new Error(`the plan service refused the subscription list (HTTP ${String(response.status)})`)
+    throw new UpstreamResponseError(`the plan service refused the subscription list (HTTP ${String(response.status)})`, response.status, text, code)
   }
   const data = envelope.data
   if (!isRecord(data) || data['hasSubscription'] !== true) return []

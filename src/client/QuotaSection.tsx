@@ -21,10 +21,10 @@
  * @module dsh-zhipu-plan/client/QuotaSection
  */
 
-import { useEffect, useState, type ReactNode } from 'react'
-import { Button, IconCheckOutlineRegular, IconRefreshOutlineRegular, IconSparkleRegular, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useState, type ReactNode } from 'react'
+import { Button, IconCheckOutlineRegular, IconRefreshOutlineRegular, IconSparkleRegular, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PlanLocaleKey } from './locales.ts'
-import type { PlanQuota, PlanQuotaLimit, PlanResetKind } from './plan-types.ts'
+import type { PlanBoosterPackSnapshot, PlanQuota, PlanQuotaLimit, PlanResetKind, PlanStartBalanceBucket } from './plan-types.ts'
 import {
   LIMIT_COLORS, fiveHourLimit, isLimitFull, remainingPercentage, remainingText, resetTimeText, toolLimit, weeklyLimit,
 } from './quota.ts'
@@ -51,6 +51,8 @@ export interface QuotaSectionProps {
   readonly locale: string
   /** The latest snapshot, or undefined before the first read lands. */
   readonly quota: PlanQuota | undefined
+  /** Optional individual booster pack snapshot, hidden cleanly when unavailable. */
+  readonly boosterPack?: PlanBoosterPackSnapshot | null
   /** The resets on hand, per window. */
   readonly resets: ResetState
   /** Whether a reset call is in flight. */
@@ -61,6 +63,16 @@ export interface QuotaSectionProps {
   readonly onRefresh: () => void
   /** Current epoch milliseconds, so countdowns tick with the page's clock. */
   readonly now: number
+}
+
+function formatStartPercent(locale: string, bucket: PlanStartBalanceBucket): string {
+  if (bucket.percentage === undefined) return '--'
+  const remaining = Math.max(0, Math.min(100, 100 - bucket.percentage))
+  return `${new Intl.NumberFormat(locale, { maximumFractionDigits: remaining >= 10 ? 0 : 1 }).format(remaining)}%`
+}
+
+function formatNumber(locale: string, value: number): string {
+  return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(value)
 }
 
 /** The buckets this deployment reports, in the order the cards show them. */
@@ -166,10 +178,12 @@ function QuotaCardView(props: {
  * @returns the section, or nothing before the first snapshot lands.
  */
 export function QuotaSection(props: QuotaSectionProps): ReactNode {
-  const { t, locale, quota, resets, resetting, onReset, onRefresh, now } = props
+  const { t, locale, quota, boosterPack, resets, resetting, onReset, onRefresh, now } = props
   const [dialogOpen, setDialogOpen] = useState(false)
   const cards = cardsOf(quota)
-  if (cards.length === 0) return null
+  const startBuckets = quota?.startPlan?.buckets ?? []
+  const showBooster = boosterPack != null && boosterPack.available
+  if (cards.length === 0 && startBuckets.length === 0 && !showBooster) return null
 
   const granted = [
     { key: 'five_hour' as const, state: resets.fiveHour },
@@ -233,6 +247,68 @@ export function QuotaSection(props: QuotaSectionProps): ReactNode {
             onOpenDialog={() => { setDialogOpen(true) }}
           />
         ))}
+        {startBuckets.map((bucket, index) => {
+          const remaining = bucket.percentage === undefined
+            ? undefined
+            : Math.max(0, Math.min(100, 100 - bucket.percentage))
+          const resetAt = resetTimeText(locale, bucket.periodEnd ?? bucket.expiresAt)
+          return (
+            <div key={bucket.bucketId} className={styles.quotaCard} style={staggerAt(cards.length + index)}>
+              <div className={styles.quotaCardHead}>
+                <span className={styles.quotaCardLabel}>{bucket.showName}</span>
+                {bucket.expiresAt === undefined ? null : (
+                  <span className={styles.sectionMeta}>
+                    {t('quotaStartPlanExpires', { time: resetTimeText(locale, bucket.expiresAt, 'dateTime') })}
+                  </span>
+                )}
+              </div>
+              <div className={styles.quotaCardFigures}>
+                <span className={styles.quotaCardValue}>{formatStartPercent(locale, bucket)}</span>
+                {resetAt === undefined ? null : <span className={styles.quotaCardReset}>{resetAt}</span>}
+              </div>
+              {bucket.remainingUnits !== undefined && bucket.totalUnits !== undefined ? (
+                <p className={styles.sectionMeta}>
+                  {t('quotaStartPlanRemaining', {
+                    remaining: formatNumber(locale, bucket.remainingUnits),
+                    total: formatNumber(locale, bucket.totalUnits),
+                  })}
+                </p>
+              ) : null}
+              <QuotaBar remaining={remaining} color={LIMIT_COLORS.fiveHour} />
+            </div>
+          )
+        })}
+        {!showBooster || boosterPack == null ? null : (
+          <div className={styles.quotaCard} style={staggerAt(cards.length + startBuckets.length)}>
+            <div className={styles.quotaCardHead}>
+              <span className={styles.quotaCardLabel}>{t('quotaBoosterTitle')}</span>
+              {boosterPack.packs.length > 0 ? (
+                <span className={styles.sectionMeta}>{t('quotaBoosterCount', { count: boosterPack.packs.length })}</span>
+              ) : null}
+            </div>
+            <div className={styles.quotaCardFigures}>
+              <span className={styles.quotaCardValue}>
+                {boosterPack.remainingPercentage === undefined
+                  ? (boosterPack.remaining === undefined ? '--' : formatNumber(locale, boosterPack.remaining))
+                  : `${new Intl.NumberFormat(locale, { maximumFractionDigits: boosterPack.remainingPercentage >= 10 ? 0 : 1 }).format(boosterPack.remainingPercentage)}%`}
+              </span>
+              {boosterPack.expiresAt === undefined ? null : (
+                <span className={styles.quotaCardReset}>
+                  {t('quotaBoosterExpires', { time: resetTimeText(locale, boosterPack.expiresAt) })}
+                </span>
+              )}
+            </div>
+            {boosterPack.remaining !== undefined && boosterPack.total !== undefined ? (
+              <p className={styles.sectionMeta}>
+                {t('quotaBoosterRemaining', {
+                  remaining: formatNumber(locale, boosterPack.remaining),
+                  total: formatNumber(locale, boosterPack.total),
+                })}
+              </p>
+            ) : null}
+            <QuotaBar remaining={boosterPack.remainingPercentage} color={LIMIT_COLORS.tools} />
+          </div>
+        )}
       </div>
       <ResetDialog
         t={t}
@@ -262,13 +338,6 @@ function ResetDialog(props: {
   readonly onReset: (kind: PlanResetKind) => void
 }): ReactNode {
   const { t, locale, open, cards, resets, resetting, now, onClose, onReset } = props
-  // One tick a second keeps the countdown honest while the dialog is open.
-  const [, setTick] = useState(0)
-  useEffect(() => {
-    if (!open) return
-    const timer = window.setInterval(() => { setTick(value => value + 1) }, 1_000)
-    return () => { window.clearInterval(timer) }
-  }, [open])
 
   if (!open) return null
   const rows = [

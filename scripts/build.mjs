@@ -9,9 +9,9 @@
  * - `lib/typert.js` — the host wire face, a copy of the generated Typert
  *   manifest with its `zod` schemas inlined, so the artifact stands alone.
  * - `lib/client.js` — the browser half in the module-table's lazy-CJS form:
- *   registering the factory is the whole file's side effect, and `react`,
- *   `react/jsx-runtime`, and the UI primitives stay `require`s the shell
- *   answers while everything else — zod included — is inlined.
+ *   registering the factory and `meta.stylesheets` is the whole file's side
+ *   effect, and `react`, `react/jsx-runtime`, `react-dom`, `zod`, and the UI
+ *   primitives stay `require`s the shell's DSH 0.3.0 module table answers.
  *
  * The build then checks what the artifacts must be true of: the wrapper exists,
  * no unanswerable `require()` survived, every class and Remote method the
@@ -23,8 +23,8 @@
  */
 
 import { build } from 'esbuild'
-import { readFileSync, rmSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { readdirSync, readFileSync, rmSync } from 'node:fs'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -32,11 +32,12 @@ const LIB = join(ROOT, 'lib')
 const MANIFEST = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
 const PACKAGE_NAME = MANIFEST.name
 
-/** Module-table specifiers the shell answers for a dynamic bundle. */
+/** Module-table specifiers the DSH 0.3.0 shell answers for a dynamic bundle. */
 const PLATFORM_MODULES = [
-  'react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', '@deepseek-ai/cordis',
-  '@deepseek-ai/dsh-client-store', '@deepseek-ai/dsh-client-ui-slots',
-  '@deepseek-ai/dsh-client-ui-primitives', '@deepseek-ai/dsh-client-ui-dockkit',
+  'react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', 'zod',
+  '@deepseek-ai/cordis', '@deepseek-ai/dsh-client-store',
+  '@deepseek-ai/dsh-client-ui-slots', '@deepseek-ai/dsh-client-ui-slots/client',
+  '@deepseek-ai/dsh-client-ui-primitives/client', '@deepseek-ai/dsh-client-ui-dockkit',
 ]
 
 /** Host packages resolved from the running application through the profile's module fallback links. */
@@ -82,9 +83,55 @@ function checkClientRequires() {
   if (!text.startsWith('window.__ModuleLoader__.load({')) {
     fail('lib/client.js does not begin with the module-table registration wrapper')
   }
-  if (!text.trimEnd().endsWith('return module.exports; } });')) {
-    fail('lib/client.js does not end with the module-table factory close')
+  if (!text.includes('meta: () => ({ stylesheets:') || !text.trimEnd().endsWith('}) });')) {
+    fail('lib/client.js does not expose meta.stylesheets in its module-table registration')
   }
+  if (/ZodObject|zod\/v4/u.test(text)) {
+    fail('lib/client.js appears to inline zod instead of requiring "zod" from PLATFORM_MODULES')
+  }
+}
+
+/** Recursively list relative paths of `.ts` / `.tsx` files under `dir`. */
+function listClientSources(dir = join(ROOT, 'src/client')) {
+  const results = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) results.push(...listClientSources(full))
+    else if (entry.name.endsWith('.ts') || entry.name.endsWith('.tsx')) {
+      results.push(relative(ROOT, full).replaceAll('\\', '/'))
+    }
+  }
+  return results.sort()
+}
+
+/** Extract the first-argument expression for every `t(...)` call in source text. */
+function extractTranslationFirstArgs(text) {
+  const args = []
+  for (const match of text.matchAll(/(?<![.\w$])(?:props\.)?t\(/gu)) {
+    let index = match.index + match[0].length
+    let depth = 1
+    let inQuote = null
+    let start = index
+    while (index < text.length && depth > 0) {
+      const ch = text[index]
+      if (inQuote !== null) {
+        if (ch === '\\') { index += 2; continue }
+        if (ch === inQuote) inQuote = null
+      } else {
+        if (ch === '\'' || ch === '"' || ch === '`') inQuote = ch
+        else if (ch === '(') depth += 1
+        else if (ch === ')') {
+          depth -= 1
+          if (depth === 0) break
+        } else if (ch === ',' && depth === 1) {
+          break
+        }
+      }
+      index += 1
+    }
+    args.push(text.slice(start, index))
+  }
+  return args
 }
 
 /** Assert every class name the markup uses is declared in the stylesheet. */
@@ -92,11 +139,12 @@ async function checkStyleClasses() {
   const { STYLE_CLASSES, STYLE_SHEET } = await import(pathToFileURL(join(ROOT, 'src/client/styles.ts')).href)
     .catch(() => fail('styles.ts must be loadable as a module'))
   const declared = new Set(STYLE_CLASSES)
-  for (const panel of ['src/client/PlanPanel.tsx', 'src/client/PlanUsagePanel.tsx']) {
-    // The import statement names the module, not a class.
-    const text = source(panel).replaceAll("from './styles.ts'", '')
-    for (const match of text.matchAll(/styles\.(\w+)/gu)) {
-      if (!declared.has(match[1])) fail(`${panel} names styles.${match[1]}, which styles.ts does not declare`)
+  for (const file of listClientSources()) {
+    if (file === 'src/client/styles.ts') continue
+    const text = source(file).replace(/^import\s[^\n]*$/gmu, '')
+    for (const match of text.matchAll(/\bstyles\.(\w+)|\bstyles\[['"](\w+)['"]\]/gu)) {
+      const name = match[1] ?? match[2]
+      if (!declared.has(name)) fail(`${file} names styles.${name}, which styles.ts does not declare`)
     }
   }
   for (const name of declared) {
@@ -115,19 +163,38 @@ async function checkDictionaries() {
     fail(`locales.ts dictionaries differ: missing in en: ${missing.join(', ') || 'none'}; missing in zh: ${extra.join(', ') || 'none'}`)
   }
   if (chinese.length === 0) fail('locales.ts declares no copy')
-  // A key the page names but the dictionary lacks renders as the key itself,
-  // which is how a raw `resetDoneWeek` reached a screenshot once.
-  const sources = [
-    'src/client/PlanPanel.tsx', 'src/client/PlanUsagePanel.tsx',
-    'src/client/QuotaSection.tsx', 'src/client/index.tsx',
-  ]
-  const requested = new Set()
-  for (const file of sources) {
-    for (const match of source(file).matchAll(/\bt\(\s*'([A-Za-z][\w]*)'/gu)) requested.add(match[1])
+  // Scan every client `.ts`/`.tsx` file for `t(...)` calls (including ternaries)
+  // and dictionary table keys (`PlanLocaleKey` tables, `label`/`hint`/`labelLong` entries).
+  const missingByFile = []
+  for (const file of listClientSources()) {
+    if (file === 'src/client/locales.ts') continue
+    const text = source(file)
+    const keys = new Set()
+    for (const expr of extractTranslationFirstArgs(text)) {
+      const cleaned = expr
+        .replace(/(?:===|!==|==|!=)\s*['"][^'"]*['"]/gu, '')
+        .replace(/['"][^'"]*['"]\s*(?:===|!==|==|!=)/gu, '')
+      for (const literal of cleaned.matchAll(/['"]([A-Za-z][\w]*)['"]/gu)) {
+        keys.add(literal[1])
+      }
+    }
+    for (const propMatch of text.matchAll(/\b(?:label|hint|labelLong)\s*[:=]\s*['"]([A-Za-z][\w]*)['"]/gu)) {
+      keys.add(propMatch[1])
+    }
+    for (const recordMatch of text.matchAll(/Record<[^,>]+,\s*PlanLocaleKey>\s*=\s*\{([^}]+)\}/gu)) {
+      for (const literal of recordMatch[1].matchAll(/:\s*['"]([A-Za-z][\w]*)['"]/gu)) {
+        keys.add(literal[1])
+      }
+    }
+    for (const typedMatch of text.matchAll(/:\s*(?:readonly\s+)?PlanLocaleKey\s*=\s*['"]([A-Za-z][\w]*)['"]/gu)) {
+      keys.add(typedMatch[1])
+    }
+    for (const key of keys) {
+      if (!(key in zh)) missingByFile.push(`${file}:${key}`)
+    }
   }
-  const unknown = [...requested].filter(key => !(key in zh))
-  if (unknown.length > 0) {
-    fail(`the page asks for dictionary keys that locales.ts does not declare: ${unknown.sort().join(', ')}`)
+  if (missingByFile.length > 0) {
+    fail(`the page asks for dictionary keys that locales.ts does not declare: ${missingByFile.sort().join(', ')}`)
   }
 }
 
@@ -192,6 +259,9 @@ await bundle({
   external: ['zod'],
 })
 
+const { STYLE_SHEET } = await import(pathToFileURL(join(ROOT, 'src/client/styles.ts')).href)
+  .catch(() => fail('styles.ts must be loadable as a module'))
+
 await bundle({
   entryPoints: [join(ROOT, 'src/client/index.tsx')],
   outfile: join(LIB, 'client.js'),
@@ -203,7 +273,9 @@ await bundle({
     js: `window.__ModuleLoader__.load({ id: ${JSON.stringify(PACKAGE_NAME)}, factory: (require) => {\n`
       + 'var module = { exports: {} }; var exports = module.exports;',
   },
-  footer: { js: 'return module.exports; } });' },
+  footer: {
+    js: `\nreturn module.exports; }, meta: () => ({ stylesheets: { 'src/client/styles.ts': { text: () => ${JSON.stringify(STYLE_SHEET)} } } }) });`,
+  },
 })
 
 await checkClientRequires()

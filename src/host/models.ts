@@ -1,41 +1,19 @@
 /**
- * The model catalogs this plugin publishes onto its two pi-ai coding routes.
+ * The model catalogs this plugin publishes onto its two pi-ai coding routes,
+ * aligned with `@earendil-works/pi-ai@1.9.0`.
  *
- * The pi-ai data files the application ships describe every GLM model the
- * coding plans served when the application was *built*. A model Zhipu launches
- * after that build appears nowhere, and a `modelOverrides` entry cannot
- * introduce one — an override reshapes an installed id, it cannot add one. So
- * the service writes this module's list into each lit route's settings
- * profile (the same document the Models page edits), and this module is where
- * a new model is added and released: declare the entry here, bump the
- * version, run `pnpm run verify`, and pack. The next route sync publishes it.
+ * In `pi-ai@1.9.0`, both `zai-coding-cn` and `zai` ship `glm-5.4`, `glm-5.3`,
+ * and `glm-5.3-flash` natively (with `zaiToolStream: true`, strict tool mode,
+ * and image resizing), and `glm-5.4` sits first so pickers lead with it.
+ * Dropped IDs that no longer exist in upstream `zai-coding-cn` are never
+ * emitted as bare `{ id }` entries, which would otherwise lose reasoning and
+ * streaming metadata.
  *
- * Entry semantics follow the `llm-pi-ai` settings schema, whose resolution
- * defaults every unset field from the installed catalog entry of the same id:
- *
- * - A bare `{ id }` keeps that model's shipped capacities, modalities, and
- *   reasoning map exactly as the catalog describes them — the right shape for
- *   every model the installed data already knows, so a pi-ai data upgrade
- *   keeps improving them under us.
- * - An entry naming an id the catalog does not describe (a brand-new model)
- *   must declare what the route needs, because nothing sits below it to
- *   inherit: capacities, modalities, the reasoning-effort map, and the wire
- *   compat. Omitting `reasoningEfforts` on such an entry would resolve the
- *   model as *non-reasoning*, silently.
- *
- * `reasoningEfforts` is the thinking-parameter control this module exists
- * for. Its keys are pi-ai's levels (`off minimal low medium high xhigh max`);
- * its values are the wire strings dispatch sends as `reasoning_effort`. A
- * level left undeclared resolves to "no wire value" (dispatch falls back to
- * the model's default thinking for it), an explicit `null` is refused for
- * every level but `off`, and `false` in place of the map disables reasoning
- * outright.
- *
- * One switch is unreachable from here by design: `compat.zaiToolStream` is
- * withheld from the settings schema (`llm-pi-ai` only lets the shipped
- * catalog data set it), so a model this module declares runs tools without
- * streamed arguments. That costs first-token latency on large tool calls and
- * nothing else.
+ * By default entries are emitted as bare `{ id }` so upstream `pi-ai@1.9.0`
+ * capacities (1M context window), modalities, and `zaiToolStream` policies are
+ * inherited intact. Setting `compactContextWindow: true` in plugin config caps
+ * the 1M coding-plan models at ZCode rev 49+'s conservative `500_000`
+ * `contextWindow` without stripping upstream compat or image rules.
  *
  * @module dsh-zhipu-plan/host/models
  */
@@ -51,21 +29,14 @@ export type PluginThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' 
 
 /**
  * The compat switches a zai-route entry may declare, narrowed to the fields
- * the `openai-completions` protocol offers and this module has a reason to
- * name. `llm-pi-ai` refuses a model-level compat switch its protocol does not
- * take, so anything else here fails the whole route at sync time — extend
- * this interface only with fields `OpenAICompletionsCompat` itself offers.
+ * `llm-pi-ai` accepts on `openai-completions`. Redundant defaults such as
+ * `supportsDeveloperRole: false` are intentionally omitted so upstream
+ * catalog definitions pass through cleanly.
  */
 export interface PluginModelCompat {
-  /** Zhipu endpoints accept no `store` field. */
   supportsStore?: boolean
-  /** Zhipu endpoints accept no `developer` role. */
-  supportsDeveloperRole?: boolean
-  /** Zhipu accepts `reasoning_effort`; URL detection alone reports false for it. */
   supportsReasoningEffort?: boolean
-  /** Zhipu caps output through `max_tokens`, not `max_completion_tokens`. */
   maxTokensField?: 'max_tokens' | 'max_completion_tokens'
-  /** Zhipu dispatches thinking through `thinking: { type }`. */
   thinkingFormat?: 'zai'
 }
 
@@ -80,66 +51,37 @@ export interface PluginModelEntry {
   compat?: PluginModelCompat
 }
 
-/**
- * GLM-5.4, the model that motivated this module: launched on both coding
- * plans after the installed pi-ai data was generated, so no catalog entry
- * exists to inherit from and the declaration below is complete.
- *
- * Capacities mirror the glm-5.3 flagship the same coding endpoints already
- * serve (1M context, 131,072 output) and the Coding Plan page's own 5.4 badge
- * (1M / 视觉); Zhipu's launch note quotes the open-platform API spec
- * (200,000 / 64,000) — the smaller numbers. If your endpoint turns out to
- * enforce the open-platform caps, this is the pair to edit: requests only
- * fail past the true limit, and a smaller pair merely packs sessions
- * conservatively.
- *
- * The effort map mirrors glm-5.3's (`low`/`high`/`max`, wire values spelled
- * as themselves); undeclared levels resolve to no wire value, `off` dispatches
- * `thinking: { type: 'disabled' }`, which the 5.4 endpoint accepts (5.3
- * refused it, which is why the shipped map pins `off` to absent — pi-ai
- * reads both the same way).
- *
- * `zaiToolStream` is deliberately absent: see the module doc.
- */
-const GLM_5_4: PluginModelEntry = {
-  id: 'glm-5.4',
-  name: 'GLM-5.4',
-  contextWindow: 1_000_000,
-  maxTokens: 131_072,
-  input: ['text', 'image'],
-  reasoningEfforts: { low: 'low', high: 'high', max: 'max' },
-  compat: {
-    supportsStore: false,
-    supportsDeveloperRole: false,
-    supportsReasoningEffort: true,
-    maxTokensField: 'max_tokens',
-    thinkingFormat: 'zai',
-  },
+/** Options controlling how the coding-plan catalog entries are shaped. */
+export interface ModelCatalogOptions {
+  /** Cap 1M upstream models to ZCode's conservative 500,000-token context window. */
+  readonly compactContextWindow?: boolean
 }
 
+/** Conservative coding-plan context cap aligned with ZCode rev 49+. */
+export const ZCODE_COMPACT_CONTEXT_WINDOW = 500_000
+
+const COMPACT_CONTEXT_IDS: ReadonlySet<string> = new Set([
+  'glm-5.4',
+  'glm-5.3',
+  'glm-5.3-flash',
+  'glm-5.3-highspeed',
+  'glm-5.2',
+  'glm-5.2-highspeed',
+])
+
 /**
- * The catalog each route serves while lit, newest model first so a freshly
- * released flagship is the first entry a picker shows. Existing models stay
- * bare ids on purpose (see the module doc); a future entry that reshapes an
- * installed model — different thinking levels, a capacity correction — adds
- * those fields to its object here.
+ * Catalog entries each coding route serves while lit, newest flagship first.
+ * Every entry exists in `pi-ai@1.9.0`'s matching built-in catalog so bare `{ id }`
+ * inherits upstream `zaiToolStream`, reasoning, and image resize behavior.
  */
 export const PLUGIN_MODEL_ROUTES: Record<PluginRouteId, readonly PluginModelEntry[]> = {
   'zai-coding-cn': [
-    GLM_5_4,
+    { id: 'glm-5.4' },
     { id: 'glm-5.3' },
     { id: 'glm-5.3-flash' },
-    { id: 'glm-5.3-highspeed' },
-    { id: 'glm-5.2' },
-    { id: 'glm-5.2-highspeed' },
-    { id: 'glm-5.1' },
-    { id: 'glm-5-turbo' },
-    { id: 'glm-4.7' },
-    { id: 'glm-4.6v' },
-    { id: 'glm-5v-turbo' },
   ],
   zai: [
-    GLM_5_4,
+    { id: 'glm-5.4' },
     { id: 'glm-5.3' },
     { id: 'glm-5.3-flash' },
     { id: 'glm-5.3-highspeed' },
@@ -148,6 +90,15 @@ export const PLUGIN_MODEL_ROUTES: Record<PluginRouteId, readonly PluginModelEntr
     { id: 'glm-5-turbo' },
     { id: 'glm-4.7' },
   ],
+}
+
+/** Build the plugin-owned catalog entries for one route with optional 500k cap. */
+export function routeCatalogEntries(route: PluginRouteId, options?: ModelCatalogOptions): PluginModelEntry[] {
+  const compact = options?.compactContextWindow === true
+  return PLUGIN_MODEL_ROUTES[route].map((entry) => {
+    if (!compact || !COMPACT_CONTEXT_IDS.has(entry.id)) return { ...entry }
+    return { ...entry, contextWindow: ZCODE_COMPACT_CONTEXT_WINDOW }
+  })
 }
 
 /** The ids one route's list owns, for telling our entries from the user's own. */
@@ -162,10 +113,12 @@ function ownedIds(route: PluginRouteId): ReadonlySet<string> {
  * a model they declared by hand on the Models page — survive every sync;
  * ids this module owns are restated from source, so an upgraded release
  * replaces its own previous entries rather than duplicating them.
- * @param stored - the route's profile value as the settings document holds it.
- * @param route - the lit route.
  */
-export function mergeRouteModels(stored: unknown, route: PluginRouteId): Array<PluginModelEntry | Record<string, unknown>> {
+export function mergeRouteModels(
+  stored: unknown,
+  route: PluginRouteId,
+  options?: ModelCatalogOptions,
+): Array<PluginModelEntry | Record<string, unknown>> {
   const owned = ownedIds(route)
   const extras: Array<Record<string, unknown>> = []
   const seen = new Set<string>()
@@ -178,22 +131,24 @@ export function mergeRouteModels(stored: unknown, route: PluginRouteId): Array<P
     seen.add(id)
     extras.push(entry as Record<string, unknown>)
   }
-  return [...PLUGIN_MODEL_ROUTES[route], ...extras]
+  return [...routeCatalogEntries(route, options), ...extras]
 }
 
 /**
  * The profile value a lit route should carry: whatever the stored profile
  * already holds (a display name, headers the user added on the Models page),
  * with this plugin's two owned fields restated.
- * @param stored - the route's profile value, or `undefined` for a first write.
- * @param apiKeyEnv - the credential reference the signed-in deployment reads.
- * @param route - the lit route.
  */
-export function routeProfileValue(stored: unknown, apiKeyEnv: string, route: PluginRouteId): Record<string, unknown> {
+export function routeProfileValue(
+  stored: unknown,
+  apiKeyEnv: string,
+  route: PluginRouteId,
+  options?: ModelCatalogOptions,
+): Record<string, unknown> {
   const base = typeof stored === 'object' && stored !== null && !Array.isArray(stored)
     ? { ...(stored as Record<string, unknown>) }
     : {}
-  return { ...base, apiKeyEnv, models: mergeRouteModels(stored, route) }
+  return { ...base, apiKeyEnv, models: mergeRouteModels(stored, route, options) }
 }
 
 /** Absent-equivalent values a schemastery round-trip may materialize for an unset field. */
@@ -230,16 +185,17 @@ function stableJson(value: unknown): string {
  * Whether the stored profile differs from what this plugin would write, in
  * the two fields the plugin owns. Everything else on the profile — the
  * user's display name, headers, capacities — is theirs; drift there is not
- * ours to repair. `undefined` counts as drift: the route is unlit in the
- * document and must be created.
- * @param stored - the route's profile value as the settings document holds it.
- * @param apiKeyEnv - the credential reference the signed-in deployment reads.
- * @param route - the lit route.
+ * ours to repair.
  */
-export function profileDrifts(stored: unknown, apiKeyEnv: string, route: PluginRouteId): boolean {
+export function profileDrifts(
+  stored: unknown,
+  apiKeyEnv: string,
+  route: PluginRouteId,
+  options?: ModelCatalogOptions,
+): boolean {
   if (typeof stored !== 'object' || stored === null || Array.isArray(stored)) return true
   const profile = stored as Record<string, unknown>
   if (profile.apiKeyEnv !== apiKeyEnv) return true
   return stableJson(Array.isArray(profile.models) ? profile.models.map(normalizeEntry) : [])
-    !== stableJson(mergeRouteModels(stored, route).map(normalizeEntry))
+    !== stableJson(mergeRouteModels(stored, route, options).map(normalizeEntry))
 }

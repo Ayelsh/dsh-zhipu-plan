@@ -57,13 +57,21 @@ export const STYLE_CLASSES = [
   'authorize', 'authorizeLink',
   // The runtime capability switches above the account card: one translucent
   // material, its grouped rows, and the states a row can hold.
-  'backendCard', 'backendHead', 'backendSubtitle', 'backendWarn',
+  'backendCard', 'backendHead', 'backendSubtitle', 'backendWarn', 'backendWarnRow', 'backendWarnAction',
   'backendList', 'backendRowSlot', 'backendRow', 'backendIcon', 'backendIconGlyph',
   'backendText', 'backendRowTitle', 'backendRowDesc', 'backendSpinner',
   'backendSwitchTrack', 'backendSwitchKnob', 'backendRowError', 'backendLoadError',
+  'backendServerPanel', 'backendServerHeading', 'backendServerList', 'backendServerRow',
+  'backendServerName', 'backendServerPill', 'backendServerDot', 'backendServerMsg',
   'backendFootnote', 'backendReadOnly',
   'backendSkeletonRow', 'backendSkeletonIcon', 'backendSkeletonText',
   'backendSkeletonBar', 'backendSkeletonSwitch',
+  // Composer input-bar quota chip and its body-portaled popover.
+  'chipTrigger', 'chipDot', 'chipLabel', 'chipResetTag',
+  'popoverCard', 'popoverHead', 'popoverTitle', 'popoverMeta', 'popoverBody',
+  'popoverRow', 'popoverRowHead', 'popoverRowName', 'popoverRowValue',
+  'popoverBar', 'popoverBarFill', 'popoverSubMeta', 'popoverResetList',
+  'popoverResetRow', 'popoverExpired', 'popoverFooter', 'popoverLink',
 ] as const
 
 /** One class name this page uses. */
@@ -740,6 +748,31 @@ body[data-ds-dark-theme] .dzp-backendCard {
   line-height: 17px;
   color: var(--dzp-be-warn);
 }
+.dzp-backendWarnRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(255, 149, 0, 0.12);
+  border: 1px solid rgba(255, 149, 0, 0.25);
+}
+.dzp-backendWarnAction {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: var(--dzp-be-warn);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  cursor: pointer;
+}
+.dzp-backendWarnAction:hover { background: rgba(255, 149, 0, 0.16); }
 
 .dzp-backendList { display: flex; flex-direction: column; min-width: 0; }
 .dzp-backendRowSlot { position: relative; display: flex; flex-direction: column; min-width: 0; }
@@ -900,6 +933,69 @@ body[data-ds-dark-theme] .dzp-backendCard {
   animation: dzp-be-fade 160ms ease-out both;
 }
 
+.dzp-backendServerPanel {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--dzp-be-hair);
+}
+.dzp-backendServerHeading {
+  margin: 0 0 6px;
+  padding: 0 2px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  color: var(--dzp-be-secondary);
+}
+.dzp-backendServerList {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.dzp-backendServerRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 4px;
+  font-size: 12.5px;
+  line-height: 17px;
+}
+.dzp-backendServerName {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--dzp-be-primary);
+}
+.dzp-backendServerPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  line-height: 15px;
+  background: var(--dzp-be-hover);
+  color: var(--dzp-be-secondary);
+}
+.dzp-backendServerDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+}
+.dzp-backendServerPill[data-state='connected'] { color: var(--dzp-be-on); background: rgba(52, 199, 89, 0.14); }
+.dzp-backendServerPill[data-state='connecting'] { color: #0A84FF; background: rgba(10, 132, 255, 0.14); }
+.dzp-backendServerPill[data-state='failed'] { color: var(--dzp-be-error); background: rgba(255, 59, 48, 0.14); }
+.dzp-backendServerPill[data-state='awaiting-credential'],
+.dzp-backendServerPill[data-state='awaiting-oauth'] { color: var(--dzp-be-warn); background: rgba(255, 149, 0, 0.14); }
+.dzp-backendServerMsg {
+  width: 100%;
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 15px;
+  color: var(--dzp-be-error);
+}
+
 .dzp-backendFootnote {
   margin: 10px 0 0;
   padding: 0 2px;
@@ -1057,8 +1153,9 @@ body[data-ds-dark-theme] .dzp-backendCard {
 .dzp-statValue {
   margin: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 6px;
+  gap: 2px 6px;
   min-width: 0;
   font-size: 17px;
   line-height: 22px;
@@ -1067,6 +1164,10 @@ body[data-ds-dark-theme] .dzp-backendCard {
   color: var(--dsw-alias-label-primary);
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
+}
+.dzp-stat:not([data-wide='true']) .dzp-statValue > span:first-child {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 /* A figure whose text is a sentence rather than a number keeps the row's
    baseline without pretending to be a figure. */
@@ -1083,6 +1184,7 @@ body[data-ds-dark-theme] .dzp-backendCard {
   letter-spacing: 0.01em;
   color: var(--dsw-alias-label-tertiary);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* ---- the range control ------------------------------------------------- */
@@ -1433,6 +1535,149 @@ body[data-ds-dark-theme] .dzp-backendCard {
   .dzp-tabPanel { animation: dzp-be-fade 160ms linear both !important; }
 }
 
+/* ---- Composer input-bar quota chip and body-portaled detail popover ----- */
+.dzp-chipTrigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.22));
+  background: var(--dsw-alias-bg-layer-2, transparent);
+  color: var(--dsw-alias-label-secondary, inherit);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+.dzp-chipTrigger:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.1));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.dzp-chipTrigger:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary, #0A84FF);
+  outline-offset: 1px;
+}
+.dzp-chipDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-brand-primary, #0A84FF);
+  flex: none;
+}
+.dzp-chipTrigger[data-tone='warning'] {
+  color: var(--dsw-alias-state-warning-primary, #FF9500);
+  border-color: rgba(255, 149, 0, 0.35);
+}
+.dzp-chipTrigger[data-tone='warning'] .dzp-chipDot {
+  background: var(--dsw-alias-state-warning-primary, #FF9500);
+}
+.dzp-chipTrigger[data-tone='danger'] {
+  color: var(--dsw-alias-state-error-primary, #FF3B30);
+  border-color: rgba(255, 59, 48, 0.38);
+}
+.dzp-chipTrigger[data-tone='danger'] .dzp-chipDot {
+  background: var(--dsw-alias-state-error-primary, #FF3B30);
+}
+.dzp-chipLabel { font-variant-numeric: tabular-nums; }
+.dzp-chipResetTag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(52, 199, 89, 0.16);
+  color: var(--dsw-alias-state-success-primary, #34C759);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.dzp-popoverCard {
+  position: fixed;
+  z-index: 1200;
+  width: 312px;
+  max-width: calc(100vw - 24px);
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.22));
+  background: var(--dsw-alias-bg-layer-2, #ffffff);
+  color: var(--dsw-alias-label-primary, #111827);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dzp-popoverHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dzp-popoverTitle { margin: 0; font-size: 13px; font-weight: 600; }
+.dzp-popoverMeta { font-size: 11.5px; color: var(--dsw-alias-label-tertiary, #6b7280); }
+.dzp-popoverBody { display: flex; flex-direction: column; gap: 8px; }
+.dzp-popoverRow { display: flex; flex-direction: column; gap: 4px; }
+.dzp-popoverRowHead { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.dzp-popoverRowName { font-size: 12px; color: var(--dsw-alias-label-secondary, #4b5563); }
+.dzp-popoverRowValue { font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.dzp-popoverBar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-3, rgba(128, 128, 128, 0.16));
+  overflow: hidden;
+}
+.dzp-popoverBarFill {
+  height: 100%;
+  width: 100%;
+  border-radius: inherit;
+  transform-origin: left center;
+  transform: scaleX(var(--dzp-fill, 0));
+}
+.dzp-popoverSubMeta { font-size: 11px; color: var(--dsw-alias-label-tertiary, #6b7280); }
+.dzp-popoverResetList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.16));
+}
+.dzp-popoverResetRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}
+.dzp-popoverExpired {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--dsw-alias-state-error-primary, #FF3B30);
+}
+.dzp-popoverFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.16));
+}
+.dzp-popoverLink {
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  color: var(--dsw-alias-brand-primary, #0A84FF);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.dzp-popoverLink:hover { text-decoration: underline; }
+
 /* The switches' own preference answers: the card's arrival keeps only its
    fade, the knob and track settle quickly and linearly, the sweep becomes a
    pulsing dot, and the skeleton stands still. */
@@ -1491,16 +1736,4 @@ export function shareScale(percent: number | undefined): Record<string, string> 
  */
 export function staggerAt(index: number): Record<string, string> {
   return { '--dzp-stagger': `${String(Math.min(index, 5) * 45)}ms` }
-}
-
-let injected = false
-
-/** Add the stylesheet to the document once, on this plugin's first materialization. */
-export function ensureStyles(): void {
-  if (injected || typeof document === 'undefined') return
-  injected = true
-  const element = document.createElement('style')
-  element.dataset['dshPlugin'] = 'dsh-zhipu-plan'
-  element.textContent = SHEET
-  document.head.append(element)
 }

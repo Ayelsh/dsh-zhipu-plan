@@ -10,7 +10,9 @@
 
 import { createRoot } from 'react-dom/client'
 import { BackendSettings } from '../src/client/BackendSettings.tsx'
+import { ComposerQuotaChip } from '../src/client/ComposerQuotaChip.tsx'
 import { PlanPanel } from '../src/client/PlanPanel.tsx'
+import { PlanQuotaStore } from '../src/client/quota-store.ts'
 import { SettingsTabs } from '../src/client/SettingsTabs.tsx'
 import { STYLE_SHEET } from '../src/client/styles.ts'
 
@@ -177,7 +179,19 @@ const TABS = [
 /** The switches the preview card shows: the three web-side ones on, the prompt language off. */
 const backendSnapshot = {
   writable: true,
-  settings: { search: true, reader: true, zread: true, zhPrompt: false },
+  settings: { search: true, reader: true, zread: true, zhPrompt: false, mcpToolLoading: 'on-demand' },
+}
+
+const previewConnectorStatus = {
+  readiness: 'ready',
+  deployment: 'bigmodel',
+  managerAvailable: true,
+  toolLoading: 'on-demand',
+  servers: [
+    { id: 'zhipu-web-search', settingKey: 'search', enabled: true, registered: true, toolLoading: 'on-demand', state: 'connected' },
+    { id: 'zhipu-web-reader', settingKey: 'reader', enabled: true, registered: true, toolLoading: 'on-demand', state: 'connected' },
+    { id: 'zhipu-zread', settingKey: 'zread', enabled: true, registered: true, toolLoading: 'on-demand', state: 'connected' },
+  ],
 }
 
 /** The copy seat, resolving keys to the dictionary text for the chosen language. */
@@ -187,6 +201,28 @@ function translate(dictionary) {
     if (params === undefined) return text
     return text.replace(/\{(\w+)\}/gu, (_match, name) => String(params[name] ?? ''))
   }
+}
+
+const boosterPack = {
+  deployment: 'bigmodel',
+  fetchedAt: NOW,
+  available: true,
+  remaining: 42,
+  total: 100,
+  used: 58,
+  remainingPercentage: 42,
+  packs: [{ id: 'bp-1', name: 'Coding Booster Pack', remaining: 42, total: 100, remainingPercentage: 42 }],
+  products: [],
+}
+
+const mcpQuota = {
+  deployment: 'bigmodel',
+  fetchedAt: NOW,
+  total: 2000,
+  used: 420,
+  remaining: 1580,
+  remainingPercentage: 79,
+  items: [],
 }
 
 /**
@@ -205,6 +241,8 @@ export function mount(element, options) {
     cancelLogin: async () => {},
     logout: async () => {},
     loadQuota: async () => quota,
+    loadBoosterPack: async () => boosterPack,
+    loadMcpQuota: async () => mcpQuota,
     loadUsage: usageRead(options),
     loadResetStatus: async () => resetStatus,
     useReset: async () => {},
@@ -219,8 +257,18 @@ export function mount(element, options) {
     <SettingsTabs
       t={t}
       tabs={TABS}
-      render={(id) => (id === 'web'
-        ? <BackendSettings t={t} load={async () => backendSnapshot} save={async () => backendSnapshot} />
+      render={(id, selectTab) => (id === 'web'
+        ? (
+          <BackendSettings
+            t={t}
+            load={async () => backendSnapshot}
+            save={async () => backendSnapshot}
+            loadConnectorStatus={async () => (options.account === false
+              ? { ...previewConnectorStatus, readiness: 'signed-out', servers: previewConnectorStatus.servers.map(s => ({ ...s, registered: false, state: 'inactive' })) }
+              : previewConnectorStatus)}
+            onOpenAccount={() => { selectTab('account') }}
+          />
+        )
         : <PlanPanel {...props} />)}
     />,
   )
@@ -228,4 +276,46 @@ export function mount(element, options) {
   setTimeout(() => {
     element.querySelectorAll('[role="tab"]')[1]?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
   }, 0)
+}
+
+/** Mount a standalone ComposerQuotaChip fixture (normal/warning/danger tone + popover). */
+export function mountChip(element, options) {
+  const t = translate(options.dictionary)
+  const usedPct = options.tone === 'danger' ? 100 : options.tone === 'warning' ? 85 : 38
+  const chipQuota = {
+    ...quota,
+    limits: [
+      { ...quota.limits[0], percentage: usedPct },
+      ...quota.limits.slice(1),
+    ],
+  }
+  const store = new PlanQuotaStore({
+    loadAccount: async () => account,
+    loadStatus: async () => ({ state: 'signed-in', account }),
+    beginLogin: async () => {},
+    loadLoginState: async () => ({ state: 'signed-in', account }),
+    cancelLogin: async () => {},
+    logout: async () => {},
+    loadQuota: async () => chipQuota,
+    loadBoosterPack: async () => boosterPack,
+    loadMcpQuota: async () => mcpQuota,
+    loadResetStatus: async () => resetStatus,
+    useReset: async () => {},
+    requestResetOpportunity: async () => ({ granted: false, nextTryAt: Date.now() + 10 * 60_000 }),
+    markResetHistoryRead: async () => {},
+  })
+  const dirSnap = { current: { provider: options.provider ?? 'zai-coding-cn', model: 'glm-5.4' } }
+  const dirStore = {
+    subscribe: () => () => {},
+    getSnapshot: () => dirSnap,
+  }
+  createRoot(element).render(
+    <ComposerQuotaChip
+      t={t}
+      store={store}
+      directory={dirStore}
+      currentLocale={() => options.localeId}
+      onOpenSettings={() => {}}
+    />,
+  )
 }

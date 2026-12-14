@@ -23,15 +23,14 @@
 import { build } from 'esbuild'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { zh, en } from '../src/client/locales.ts'
+import { resolveDshHarness } from './_dsh-harness.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const HARNESS = resolve(process.env['DSH_HARNESS_ROOT'] ?? join(ROOT, '..', '..', 'deepseek-harness'))
-const ANCHOR = join(HARNESS, 'packages/client/ui-primitives/package.json')
-const require = createRequire(ANCHOR)
+const HARNESS = resolveDshHarness()
+const REACT = HARNESS.resolveReact()
 const OUT = resolve(process.argv[2] ?? join(ROOT, 'preview/plan-page.html'))
 const EXPLICIT = process.argv[2] !== undefined
 
@@ -47,14 +46,16 @@ await build({
   jsx: 'automatic',
   logLevel: 'warning',
   alias: {
-    'react': require.resolve('react'),
-    'react/jsx-runtime': require.resolve('react/jsx-runtime'),
-    'react-dom/client': require.resolve('react-dom/client'),
+    'react': REACT.react,
+    'react/jsx-runtime': REACT.jsxRuntime,
+    'react-dom': REACT.reactDom,
+    'react-dom/client': REACT.reactDomClient,
+    '@deepseek-ai/dsh-client-ui-primitives/client': join(ROOT, 'scripts/preview-primitives.jsx'),
     '@deepseek-ai/dsh-client-ui-primitives': join(ROOT, 'scripts/preview-primitives.jsx'),
   },
 })
 
-const { JSDOM } = require('jsdom')
+const { JSDOM } = HARNESS.loadJsdom()
 const dom = new JSDOM('<!doctype html><html><body><div id="host"></div></body></html>', { pretendToBeVisual: true })
 const { window } = dom
 globalThis.window = window
@@ -128,8 +129,37 @@ const allTime = await capture(
 
 const inFrame = await capture({ dictionary: zh, localeId: 'zh-CN', loginState: { state: 'signed-in' } })
 
+async function captureChip(options, openPopover = false) {
+  const host = window.document.createElement('div')
+  window.document.body.append(host)
+  preview.mountChip(host, options)
+  await new Promise(resolve => setTimeout(resolve, 120))
+  let popoverHtml = ''
+  if (openPopover) {
+    const trigger = host.querySelector('.dzp-chipTrigger')
+    trigger?.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 120))
+    const popovers = [...window.document.body.querySelectorAll('.dzp-popoverCard')]
+    popoverHtml = popovers.map((el) => {
+      const clone = el.cloneNode(true)
+      clone.style.position = 'static'
+      clone.style.right = 'auto'
+      clone.style.bottom = 'auto'
+      return clone.outerHTML
+    }).join('')
+    for (const el of popovers) el.remove()
+  }
+  const chipHtml = host.innerHTML
+  host.remove()
+  return { chipHtml, popoverHtml }
+}
+
+const chipNormal = await captureChip({ dictionary: zh, localeId: 'zh-CN', tone: 'normal' }, true)
+const chipWarning = await captureChip({ dictionary: zh, localeId: 'zh-CN', tone: 'warning' })
+const chipDanger = await captureChip({ dictionary: en, localeId: 'en', tone: 'danger' })
+
 const themeCss = ['base.css', 'design-platform.css']
-  .map(name => readFileSync(join(HARNESS, 'packages/client/ui-theme/src/styles', name), 'utf8'))
+  .map(name => readFileSync(join(HARNESS.uiThemeStylesDir, name), 'utf8'))
   .join('\n')
 
 const page = `<!doctype html>
@@ -189,6 +219,15 @@ body { margin: 0; padding: 24px; background: var(--dsw-alias-bg-base); color: va
   <div class="dzp-preview-host" id="g">${readFailed}</div>
   <p class="dzp-preview-label">全部时间 / all time</p>
   <div class="dzp-preview-host" id="h">${allTime}</div>
+  <p class="dzp-preview-label">对话栏额度胶囊与详情浮层 / composer quota chip & popover</p>
+  <div class="dzp-preview-host" id="m" style="display:flex;flex-direction:column;gap:16px">
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+      ${chipNormal.chipHtml}
+      ${chipWarning.chipHtml}
+      ${chipDanger.chipHtml}
+    </div>
+    <div>${chipNormal.popoverHtml}</div>
+  </div>
   <p class="dzp-preview-label">宿主皮肤重绘 [role=switch] 时 / under a host skin that restyles every switch</p>
   <style>
   /* A scoped copy of the rules dsh-liquid-glass applies globally, with one more

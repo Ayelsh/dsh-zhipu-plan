@@ -44,7 +44,7 @@ export interface SettingsTabsProps {
   /** The views, in the order the bar presents them. */
   readonly tabs: readonly SettingsTabSpec[]
   /** Render one view's content; called only for a mounted view. */
-  readonly render: (id: string) => ReactNode
+  readonly render: (id: string, selectTab: (id: string) => void) => ReactNode
 }
 
 /**
@@ -128,7 +128,7 @@ export function SettingsTabs(props: SettingsTabsProps): ReactNode {
               aria-labelledby={`${tabsId}-tab-${tab.id}`}
               hidden={!selected}
             >
-              {render(tab.id)}
+              {render(tab.id, (nextId) => { setActiveId(nextId) })}
             </div>
           )
         })}

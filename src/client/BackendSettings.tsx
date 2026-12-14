@@ -1,20 +1,25 @@
 /**
- * The runtime capability switches: search, reader, GitHub tools, and the
- * tool prompt language.
+ * The runtime capability switches and live native MCP connector status card.
  *
- * These are volatile plugin settings on the host - flipping one mounts or
- * unmounts the matching global tools on the next turn, with no restart. The
- * tools are additional: the harness's own web_search and web_fetch stay
- * exactly as they are. The page reads the namespace's resolved value through
- * the settings Remote and writes one field at a time. Every string lives in
- * `./locales.ts`.
+ * All five volatile settings (`search`, `reader`, `zread`, `zhPrompt`, and
+ * `mcpToolLoading`) read/write through the host `settings` namespace and take
+ * effect immediately via `McpConnector`, while live server connection states
+ * and account readiness come from `@Remote zhipuPlan/connectorStatus`.
  *
  * @module dsh-zhipu-plan/client/BackendSettings
  */
 
 import { useCallback, useEffect, useState, type CSSProperties, type ReactNode } from 'react'
-import type { PlanBackendSettingKey, PlanBackendSettingsSnapshot } from './plan-types.ts'
+import type {
+  McpToolLoadingMode,
+  PlanBackendSettingKey,
+  PlanBackendSettingsSnapshot,
+  ZhipuConnectorReadiness,
+  ZhipuConnectorStatus,
+  ZhipuMcpServerState,
+} from './plan-types.ts'
 import type { PlanLocaleKey } from './locales.ts'
+import type { PlanQuotaStore } from './quota-store.ts'
 import { styles } from './styles.ts'
 
 /** This page's copy seat. */
@@ -26,10 +31,18 @@ export interface BackendSettingsProps {
   /** Read the resolved switches, or undefined when the namespace is absent. */
   readonly load: () => Promise<PlanBackendSettingsSnapshot | undefined>
   /** Write one switch and return the refreshed snapshot. */
-  readonly save: (key: PlanBackendSettingKey, value: boolean) => Promise<PlanBackendSettingsSnapshot>
+  readonly save: (
+    key: PlanBackendSettingKey,
+    value: boolean | McpToolLoadingMode,
+  ) => Promise<PlanBackendSettingsSnapshot>
+  /** Read live MCP connector readiness and per-server states. */
+  readonly loadConnectorStatus?: () => Promise<ZhipuConnectorStatus | undefined>
+  /** Shared quota/status store; refreshes connector status when account status changes. */
+  readonly store?: PlanQuotaStore
+  /** Switch the settings panel to the Plan Account view for sign-in / recovery. */
+  readonly onOpenAccount?: () => void
 }
 
-/** One row's fixed dress: where its copy lives and the tint its icon wears. */
 interface RowSpec {
   readonly key: PlanBackendSettingKey
   readonly label: PlanLocaleKey
@@ -38,7 +51,6 @@ interface RowSpec {
   readonly glyph: ReactNode
 }
 
-/** The four switches, in the order the card presents them. */
 const ROWS: readonly RowSpec[] = [
   {
     key: 'search',
@@ -92,22 +104,66 @@ const ROWS: readonly RowSpec[] = [
       </svg>
     ),
   },
+  {
+    key: 'mcpToolLoading',
+    label: 'backendToolLoading',
+    hint: 'backendToolLoadingHint',
+    tint: '#30D158',
+    glyph: (
+      <svg className={styles.backendIconGlyph} viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+        <path d="M8.8 2.2 4.3 8.8h3.4l-.5 5 4.5-6.6H8.3l.5-5z" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+      </svg>
+    ),
+  },
 ]
 
-/** The switch rows shown while the snapshot is still on its way. */
-const SKELETON_SLOTS = [0, 1, 2, 3] as const
+const SKELETON_SLOTS = [0, 1, 2, 3, 4] as const
 
-/**
- * The capability switches card: one translucent material, one grouped list.
- * @param props - the read/write operations and the page's translate seat.
- */
+const READINESS_KEYS: Readonly<Record<Exclude<ZhipuConnectorReadiness, 'ready'>, PlanLocaleKey>> = {
+  'signed-out': 'backendNotReadySignedOut',
+  expired: 'backendNotReadyExpired',
+  'missing-credential': 'backendNotReadyCredential',
+  'manager-unavailable': 'backendManagerUnavailable',
+}
+
+const SERVER_STATE_KEYS: Readonly<Record<ZhipuMcpServerState, PlanLocaleKey>> = {
+  connected: 'backendServerStateConnected',
+  connecting: 'backendServerStateConnecting',
+  failed: 'backendServerStateFailed',
+  disabled: 'backendServerStateDisabled',
+  inactive: 'backendServerStateInactive',
+  'awaiting-credential': 'backendServerStateAwaitingCredential',
+  'awaiting-oauth': 'backendServerStateAwaitingOauth',
+  unavailable: 'backendServerStateUnavailable',
+}
+
+function isSwitchChecked(
+  key: PlanBackendSettingKey,
+  snapshot: PlanBackendSettingsSnapshot | undefined,
+  optimistic: Partial<Record<PlanBackendSettingKey, boolean | McpToolLoadingMode>>,
+): boolean {
+  const value = optimistic[key] ?? snapshot?.settings[key]
+  if (key === 'mcpToolLoading') return value !== 'eager'
+  return value === true
+}
+
+/** Render capability switches, readiness banner, and native MCP server status. */
 export function BackendSettings(props: BackendSettingsProps): ReactNode {
-  const { t, load, save } = props
+  const { t, load, save, loadConnectorStatus, store, onOpenAccount } = props
   const [snapshot, setSnapshot] = useState<PlanBackendSettingsSnapshot>()
+  const [connector, setConnector] = useState<ZhipuConnectorStatus>()
   const [loadFailed, setLoadFailed] = useState(false)
   const [pending, setPending] = useState<PlanBackendSettingKey>()
   const [failedKey, setFailedKey] = useState<PlanBackendSettingKey>()
-  const [optimistic, setOptimistic] = useState<Partial<Record<PlanBackendSettingKey, boolean>>>({})
+  const [optimistic, setOptimistic] = useState<Partial<Record<PlanBackendSettingKey, boolean | McpToolLoadingMode>>>({})
+
+  const refreshConnector = useCallback((): void => {
+    if (loadConnectorStatus === undefined) return
+    void loadConnectorStatus().then(
+      (value) => { setConnector(value) },
+      () => {},
+    )
+  }, [loadConnectorStatus])
 
   useEffect(() => {
     let current = true
@@ -116,17 +172,44 @@ export function BackendSettings(props: BackendSettingsProps): ReactNode {
       (value) => { if (current) setSnapshot(value) },
       () => { if (current) setLoadFailed(true) },
     )
+    if (loadConnectorStatus !== undefined) {
+      void loadConnectorStatus().then(
+        (value) => { if (current) setConnector(value) },
+        () => {},
+      )
+    }
     return () => { current = false }
-  }, [load])
+  }, [load, loadConnectorStatus])
+
+  useEffect(() => {
+    if (store === undefined || loadConnectorStatus === undefined) return undefined
+    let previousState = store.getSnapshot().status.state
+    let settleTimer: ReturnType<typeof setTimeout> | undefined
+    const unsubscribe = store.subscribe(() => {
+      const nextState = store.getSnapshot().status.state
+      if (nextState === previousState) return
+      previousState = nextState
+      refreshConnector()
+      if (settleTimer !== undefined) clearTimeout(settleTimer)
+      settleTimer = setTimeout(() => { refreshConnector() }, 600)
+    })
+    return () => {
+      if (settleTimer !== undefined) clearTimeout(settleTimer)
+      unsubscribe()
+    }
+  }, [store, loadConnectorStatus, refreshConnector])
 
   const toggle = useCallback(async (key: PlanBackendSettingKey) => {
     if (pending !== undefined || snapshot === undefined || !snapshot.writable) return
-    const next = !(optimistic[key] ?? snapshot.settings[key])
+    const nextValue: boolean | McpToolLoadingMode = key === 'mcpToolLoading'
+      ? (isSwitchChecked(key, snapshot, optimistic) ? 'eager' : 'on-demand')
+      : !isSwitchChecked(key, snapshot, optimistic)
     setPending(key)
     setFailedKey(undefined)
-    setOptimistic((prior) => ({ ...prior, [key]: next }))
+    setOptimistic(prior => ({ ...prior, [key]: nextValue }))
     try {
-      setSnapshot(await save(key, next))
+      setSnapshot(await save(key, nextValue))
+      refreshConnector()
     } catch {
       setFailedKey(key)
     } finally {
@@ -138,25 +221,37 @@ export function BackendSettings(props: BackendSettingsProps): ReactNode {
         return rest
       })
     }
-  }, [optimistic, pending, save, snapshot])
+  }, [optimistic, pending, refreshConnector, save, snapshot])
 
-  // The host may mark a snapshot whose tools cannot actually run; nothing in
-  // the current wire type says so, so the warning only appears when it does.
-  const notReady = (snapshot as { readonly ready?: boolean } | undefined)?.ready === false
   const loading = snapshot === undefined && !loadFailed
   const frozen = snapshot !== undefined && !snapshot.writable
+  const readiness = connector?.readiness
+  const readinessKey = readiness !== undefined && readiness !== 'ready'
+    ? READINESS_KEYS[readiness]
+    : undefined
+  const showAccountCta = onOpenAccount !== undefined
+    && (readiness === 'signed-out' || readiness === 'expired' || readiness === 'missing-credential')
 
   return (
     <section className={styles.backendCard}>
       <header className={styles.backendHead}>
         <p className={styles.backendSubtitle}>{t('backendHint')}</p>
-        {notReady ? <p className={styles.backendWarn}>{t('backendNotReady')}</p> : undefined}
+        {readinessKey !== undefined ? (
+          <div className={styles.backendWarnRow} role="status">
+            <p className={styles.backendWarn}>{t(readinessKey)}</p>
+            {showAccountCta ? (
+              <button type="button" className={styles.backendWarnAction} onClick={onOpenAccount}>
+                {t('backendOpenAccount')}
+              </button>
+            ) : undefined}
+          </div>
+        ) : undefined}
       </header>
       {loadFailed ? (
         <p className={styles.backendLoadError}>{t('backendLoadFailed')}</p>
       ) : loading ? (
         <div className={styles.backendList} aria-busy="true">
-          {SKELETON_SLOTS.map((slot) => (
+          {SKELETON_SLOTS.map(slot => (
             <div key={slot} className={styles.backendSkeletonRow}>
               <span className={styles.backendSkeletonIcon} />
               <span className={styles.backendSkeletonText}>
@@ -170,14 +265,13 @@ export function BackendSettings(props: BackendSettingsProps): ReactNode {
       ) : (
         <div className={styles.backendList}>
           {ROWS.map((spec) => {
-            const stored = snapshot?.settings[spec.key] === true
-            const value = optimistic[spec.key] ?? stored
+            const checked = isSwitchChecked(spec.key, snapshot, optimistic)
             return (
               <div key={spec.key} className={styles.backendRowSlot}>
                 <button
                   type="button"
                   role="switch"
-                  aria-checked={value}
+                  aria-checked={checked}
                   aria-label={t(spec.label)}
                   aria-disabled={pending === spec.key}
                   className={styles.backendRow}
@@ -207,6 +301,25 @@ export function BackendSettings(props: BackendSettingsProps): ReactNode {
           })}
         </div>
       )}
+      {connector !== undefined && connector.servers.length > 0 ? (
+        <div className={styles.backendServerPanel}>
+          <h4 className={styles.backendServerHeading}>{t('backendConnectorsTitle')}</h4>
+          <div className={styles.backendServerList}>
+            {connector.servers.map(server => (
+              <div key={server.id} className={styles.backendServerRow}>
+                <span className={styles.backendServerName}>{server.id}</span>
+                <span className={styles.backendServerPill} data-state={server.state}>
+                  <span className={styles.backendServerDot} aria-hidden="true" />
+                  {t(SERVER_STATE_KEYS[server.state])}
+                </span>
+                {server.message === undefined ? undefined : (
+                  <p className={styles.backendServerMsg}>{server.message}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : undefined}
       <p className={styles.backendFootnote}>{t('backendFootnote')}</p>
       {frozen ? <p className={styles.backendReadOnly}>{t('backendReadOnly')}</p> : undefined}
     </section>
